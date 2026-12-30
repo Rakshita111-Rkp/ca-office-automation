@@ -1,0 +1,63 @@
+# ==============================================================================
+# CA OFFICE DOCUMENT AUTOMATION — STRICT SECURITY .gitignore
+# NEVER commit client documents, databases, credentials, tokens, logs, or backups!
+# ==============================================================================
+
+# Real client folders & generated office outputs
+01_CLIENT_MASTER/
+02_CLIENT_DOCUMENTS/
+03_PROCESSED_DATA/
+04_GST_RETURNS/
+05_TALLY_IMPORTS/
+06_TALLY_ERRORS/
+07_BANK_STATEMENTS/
+08_REPORTS/
+09_AUDIT_LOGS/
+10_BACKUPS/
+11_UNIDENTIFIED_DOCUMENTS/
+TEST_DUMMY_FILES/
+TEST_SAMPLES/
+
+# Production database, staging & encrypted credential vault
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.dpapi
+
+# Secrets, OAuth credentials, tokens & local environment files
+.env
+.env.*
+!.env.example
+config/settings.json
+config/client_secret*.json
+config/credentials.json
+*client_secret*.json
+*token*.json
+*.pem
+*.key
+*.pfx
+*.p12
+
+# Logs & temporary files
+*.log
+*.tmp
+*.bak
+~$*
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
