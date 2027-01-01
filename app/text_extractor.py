@@ -6,16 +6,20 @@ Runs 100% locally. Never uploads client documents to any external service.
 from __future__ import annotations
 
 import csv
+import io
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from pypdf import PdfReader
 from PIL import Image, ExifTags
 import openpyxl
 from docx import Document as DocxDocument
+
+OCR_LOW_CONFIDENCE_THRESHOLD = 70.0
 
 
 @dataclass
@@ -29,6 +33,8 @@ class ExtractionResult:
     metadata: Dict[str, str] = field(default_factory=dict)
     page_count: int = 0
     ocr_used: bool = False
+    ocr_confidence: Optional[float] = None
+    low_confidence: bool = False
 
 
 def _find_tesseract_exe() -> Optional[str]:
@@ -44,23 +50,131 @@ def _find_tesseract_exe() -> Optional[str]:
     return None
 
 
-def _try_tesseract_ocr(image_path: Path) -> str:
+def _find_pdftoppm_exe() -> Optional[str]:
+    found = shutil.which("pdftoppm")
+    if found:
+        return found
+    for candidate in (
+        r"C:\Program Files\poppler\Library\bin\pdftoppm.exe",
+        r"C:\poppler\Library\bin\pdftoppm.exe",
+    ):
+        if Path(candidate).exists():
+            return candidate
+    return None
+
+
+def _try_tesseract_ocr_with_confidence(image_path: Path) -> Tuple[str, Optional[float]]:
+    """Run 100% local Tesseract OCR using TSV output to capture word confidence scores."""
     exe = _find_tesseract_exe()
     if not exe:
-        return ""
+        return "", None
     try:
         proc = subprocess.run(
-            [exe, str(image_path), "stdout", "--psm", "6"],
+            [exe, str(image_path), "stdout", "--psm", "6", "tsv"],
             capture_output=True,
             text=True,
-            timeout=25,
+            timeout=35,
             check=False,
         )
-        if proc.returncode == 0:
-            return proc.stdout.strip()
+        if proc.returncode != 0 or not proc.stdout:
+            return "", None
+
+        lines_by_key: Dict[Tuple[str, str, str, str], List[str]] = {}
+        confs: List[float] = []
+        reader = csv.DictReader(io.StringIO(proc.stdout), delimiter="\t")
+        for row in reader:
+            txt = (row.get("text") or "").strip()
+            if not txt:
+                continue
+            key = (
+                row.get("page_num", "0"),
+                row.get("block_num", "0"),
+                row.get("par_num", "0"),
+                row.get("line_num", "0"),
+            )
+            lines_by_key.setdefault(key, []).append(txt)
+            try:
+                c = float(row.get("conf", "-1"))
+                if c >= 0:
+                    confs.append(c)
+            except ValueError:
+                pass
+
+        text = "\n".join(" ".join(words) for words in lines_by_key.values()).strip()
+        avg_conf = round(sum(confs) / len(confs), 1) if confs else None
+        return text, avg_conf
     except Exception:
-        pass
-    return ""
+        return "", None
+
+
+def _try_tesseract_ocr(image_path: Path) -> str:
+    txt, _conf = _try_tesseract_ocr_with_confidence(image_path)
+    return txt
+
+
+def _try_scanned_pdf_ocr(file_path: Path, reader: PdfReader, max_pages: int = 8) -> Tuple[str, Optional[float], str]:
+    """Attempt local OCR on a scanned PDF using Tesseract (+ Poppler pdftoppm or embedded page images)."""
+    if not _find_tesseract_exe():
+        return (
+            "",
+            None,
+            "PDF contains no selectable text (likely a scanned PDF), and local Tesseract OCR is not installed. See OCR_SETUP.md. Manual review required.",
+        )
+
+    chunks: List[str] = []
+    confs: List[float] = []
+    pdftoppm = _find_pdftoppm_exe()
+
+    with tempfile.TemporaryDirectory(prefix="ca_ocr_") as tmp:
+        tmp_dir = Path(tmp)
+        img_paths: List[Path] = []
+        if pdftoppm:
+            try:
+                prefix = tmp_dir / "page"
+                subprocess.run(
+                    [pdftoppm, "-png", "-r", "220", "-f", "1", "-l", str(max_pages), str(file_path), str(prefix)],
+                    capture_output=True,
+                    timeout=60,
+                    check=False,
+                )
+                img_paths = sorted(tmp_dir.glob("page-*.png"))
+            except Exception:
+                img_paths = []
+
+        # Fallback: extract embedded raster images directly from PDF pages via pypdf
+        if not img_paths:
+            for p_idx, page in enumerate(reader.pages[:max_pages]):
+                try:
+                    for im_idx, im_file in enumerate(page.images):
+                        out_im = tmp_dir / f"emb_{p_idx}_{im_idx}_{Path(im_file.name).name}"
+                        out_im.write_bytes(im_file.data)
+                        img_paths.append(out_im)
+                except Exception:
+                    continue
+
+        if not img_paths:
+            return (
+                "",
+                None,
+                "Scanned PDF could not be converted to images for local OCR. Install Poppler (pdftoppm) — see OCR_SETUP.md. Manual review required.",
+            )
+
+        for im_path in img_paths[:max_pages]:
+            txt, conf = _try_tesseract_ocr_with_confidence(im_path)
+            if txt:
+                chunks.append(txt)
+            if conf is not None:
+                confs.append(conf)
+
+    combined = "\n".join(chunks).strip()
+    avg_conf = round(sum(confs) / len(confs), 1) if confs else None
+    if not combined:
+        return (
+            "",
+            None,
+            "Local OCR ran on the scanned PDF but could not read usable text. Manual review required.",
+        )
+    return combined, avg_conf, ""
 
 
 def _extract_pdf(file_path: Path) -> ExtractionResult:
@@ -103,9 +217,22 @@ def _extract_pdf(file_path: Path) -> ExtractionResult:
         result.text = "\n".join(chunks).strip()
         if not result.text:
             result.is_scanned_or_image = True
-            result.error_reason = (
-                "PDF contains no selectable text (likely a scanned image PDF). Manual review required."
-            )
+            ocr_txt, ocr_conf, ocr_err = _try_scanned_pdf_ocr(file_path, reader)
+            if ocr_txt:
+                result.text = ocr_txt
+                result.ocr_used = True
+                result.ocr_confidence = ocr_conf
+                if ocr_conf is None or ocr_conf < OCR_LOW_CONFIDENCE_THRESHOLD:
+                    result.low_confidence = True
+                    conf_lbl = f"{ocr_conf:.1f}%" if ocr_conf is not None else "unknown"
+                    result.error_reason = (
+                        f"Scanned PDF read by local OCR with low confidence ({conf_lbl} < {OCR_LOW_CONFIDENCE_THRESHOLD:.0f}%). "
+                        "Manual review required before accounting/GST use."
+                    )
+            else:
+                result.error_reason = ocr_err or (
+                    "PDF contains no selectable text (likely a scanned image PDF). Manual review required."
+                )
         return result
     except Exception as exc:
         return ExtractionResult(
@@ -210,14 +337,22 @@ def _extract_image(file_path: Path) -> ExtractionResult:
                     if tag_name in ("DateTime", "DateTimeOriginal", "DateTimeDigitized"):
                         result.metadata[tag_name] = str(val)
 
-        # Optional local OCR if Tesseract is installed on laptop
-        ocr_text = _try_tesseract_ocr(file_path)
+        # Optional local OCR if Tesseract is installed on laptop (never sends files externally)
+        ocr_text, ocr_conf = _try_tesseract_ocr_with_confidence(file_path)
         if ocr_text:
             result.text = ocr_text
             result.ocr_used = True
+            result.ocr_confidence = ocr_conf
+            if ocr_conf is None or ocr_conf < OCR_LOW_CONFIDENCE_THRESHOLD:
+                result.low_confidence = True
+                conf_lbl = f"{ocr_conf:.1f}%" if ocr_conf is not None else "unknown"
+                result.error_reason = (
+                    f"Image read by local OCR with low confidence ({conf_lbl} < {OCR_LOW_CONFIDENCE_THRESHOLD:.0f}%). "
+                    "Manual review required before accounting/GST use."
+                )
         else:
             result.error_reason = (
-                "Image document: local OCR (Tesseract) is not installed, so contents cannot be auto-read."
+                "Image document: local OCR (Tesseract) is not installed, so contents cannot be auto-read. See OCR_SETUP.md."
             )
         return result
     except Exception as exc:
