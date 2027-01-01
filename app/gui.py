@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, Optional
 from .bank_processor import BankStatementProcessor
 from .bank_reconciler import BankReconciler
 from .config import APP_NAME, AppPaths, AppSettings, CATEGORY_LABELS, save_settings
+from .dashboard_overview import DEFAULT_EXPECTED_CHECKLIST, DashboardOverviewService
 from .folder_manager import format_mmmyy
 from .gst_utils import fy_months_mmmyy, get_default_fy_options, mmmyy_to_fy
 from .phase2_engine import Phase2Engine
@@ -174,6 +175,7 @@ class CAOfficeApp(tk.Tk):
         self.tally_mgr = TallyManager(engine.paths, engine.db, engine.audit)
         self.bank_proc = BankStatementProcessor(engine.paths, engine.db, engine.audit)
         self.bank_recon = BankReconciler(engine.paths, engine.db, engine.audit, self.bank_proc, self.tally_mgr)
+        self.overview_svc = DashboardOverviewService(engine.db)
 
         self._auto_sync_running = False
         self._auto_sync_after_id: Optional[str] = None
@@ -505,12 +507,37 @@ class CAOfficeApp(tk.Tk):
         ttk.Button(quick_row, text="Open Review Report", style="Secondary.TButton", command=self._open_review_report).pack(side="left", padx=(0, 6))
         ttk.Button(quick_row, text="Unidentified Docs", style="Secondary.TButton", command=lambda: _open_path(self.paths.unidentified_dir)).pack(side="left")
 
-        # Row 3: Recent Sync Runs Table
+        # Row 3: Per-Client Monthly Overview (attention needed first)
+        ov_card = self._make_card(root, fill="x", pady=(0, 8))
+        top_ov = tk.Frame(ov_card, bg=BG_CARD)
+        top_ov.pack(fill="x", pady=(0, 6))
+        tk.Label(top_ov, text="CLIENT MONTHLY STATUS OVERVIEW (NEEDS ATTENTION FIRST)", bg=BG_CARD, fg=PRIMARY, font=("Segoe UI", 10, "bold")).pack(side="left")
+        ttk.Button(top_ov, text="Edit Expected Checklist", style="Secondary.TButton", command=self._on_edit_expected_checklist).pack(side="right", padx=(6, 0))
+        ttk.Button(top_ov, text="Refresh", style="Secondary.TButton", command=self.refresh_all).pack(side="right")
+
+        ov_cols = ("client", "received", "missing", "processed", "gst", "r2b", "tally", "bank", "errors", "approvals", "completed")
+        self.tree_overview = ttk.Treeview(ov_card, columns=ov_cols, show="headings", height=6)
+        for cid, lbl, w in [
+            ("client", "Client", 155), ("received", "Docs", 48), ("missing", "Missing Docs", 180),
+            ("processed", "Proc.", 48), ("gst", "GST Status", 145), ("r2b", "2B Recon", 110),
+            ("tally", "Tally", 95), ("bank", "Bank", 105), ("errors", "Err", 42),
+            ("approvals", "Appr.", 48), ("completed", "Done", 120),
+        ]:
+            self.tree_overview.heading(cid, text=lbl)
+            self.tree_overview.column(cid, width=w, anchor="center" if cid in ("received", "processed", "errors", "approvals") else "w")
+        self.tree_overview.tag_configure("attn", background=WARNING_BG)
+        self.tree_overview.tag_configure("err", background=DANGER_BG)
+        self.tree_overview.tag_configure("ok", background=SUCCESS_BG)
+        ov_sb = ttk.Scrollbar(ov_card, orient="vertical", command=self.tree_overview.yview)
+        self.tree_overview.configure(yscrollcommand=ov_sb.set)
+        self.tree_overview.pack(side="left", fill="x", expand=True)
+        ov_sb.pack(side="right", fill="y")
+
+        # Row 4: Recent Sync Runs Table
         recent_card = self._make_card(root, fill="both", expand=True)
         top_r = tk.Frame(recent_card, bg=BG_CARD)
         top_r.pack(fill="x", pady=(0, 8))
         tk.Label(top_r, text="RECENT SYNCHRONISATION ACTIVITY", bg=BG_CARD, fg=PRIMARY, font=("Segoe UI", 10, "bold")).pack(side="left")
-        ttk.Button(top_r, text="Refresh", style="Secondary.TButton", command=self.refresh_all).pack(side="right")
 
         cols = ("time", "trigger", "status", "downloaded", "duplicates", "review", "failed", "summary")
         self.tree_runs = ttk.Treeview(recent_card, columns=cols, show="headings", height=8)
@@ -1172,6 +1199,35 @@ class CAOfficeApp(tk.Tk):
         for tv in (self.tree_acct, self.tree_gst_status, self.tree_gst_issues):
             for r in tv.get_children():
                 tv.delete(r)
+
+        # Per-client monthly dashboard overview (sorted attention needed first)
+        for r in self.tree_overview.get_children():
+            self.tree_overview.delete(r)
+        try:
+            ov_rows = self.overview_svc.build_monthly_overview(rp)
+            for row in ov_rows:
+                tag = "err" if row["errors"] > 0 else ("attn" if (row["missing_count"] > 0 or row["pending_approvals"] > 0) else "ok")
+                self.tree_overview.insert(
+                    "",
+                    "end",
+                    iid=row["client_id"],
+                    tags=(tag,),
+                    values=(
+                        f"{row['client_id']} — {row['client_name']}",
+                        row["docs_received"],
+                        row["missing"],
+                        row["processed"],
+                        row["gst_status"],
+                        row["recon_2b_status"],
+                        row["tally_status"],
+                        row["bank_status"],
+                        row["errors"],
+                        row["pending_approvals"],
+                        row["completed"],
+                    ),
+                )
+        except Exception as exc:
+            self._set_status(f"Could not refresh monthly overview: {exc}")
 
         if not cid or not rp:
             self.lbl_phase2_bar.configure(text="")
@@ -2108,6 +2164,50 @@ class CAOfficeApp(tk.Tk):
             return
         self.bank_recon.manual_match(int(sel[0]), "MANUAL", ref, f"Manually matched to {ref}")
         self._refresh_bank_entries_table()
+
+    def _on_edit_expected_checklist(self) -> None:
+        sel = self.tree_overview.selection()
+        cid = sel[0] if sel else self._get_selected_client_id()
+        if not cid:
+            messagebox.showinfo("Select Client", "Please select a client row in the overview table (or the Active Client dropdown).")
+            return
+        client = next((c for c in self._clients_cache if c["client_id"] == cid), None)
+        cname = client["client_name"] if client else cid
+        current = {it["category_code"]: bool(it["expected_monthly"]) for it in self.overview_svc.get_expected_checklist(cid)}
+
+        win = tk.Toplevel(self)
+        win.title(f"Expected Monthly Documents — {cid} ({cname})")
+        win.configure(bg=BG_CARD)
+        win.geometry("400x310")
+        win.transient(self)
+        win.grab_set()
+        tk.Label(
+            win,
+            text=f"Tick which documents {cname} must provide every month.\nUnticked categories will not be counted as 'Missing'.",
+            bg=BG_CARD,
+            fg=PRIMARY,
+            font=("Segoe UI", 9, "bold"),
+            justify="left",
+        ).pack(anchor="w", padx=16, pady=(14, 10))
+
+        chk_vars: Dict[str, tk.BooleanVar] = {}
+        for code, label in DEFAULT_EXPECTED_CHECKLIST:
+            v = tk.BooleanVar(value=current.get(code, False))
+            chk_vars[code] = v
+            ttk.Checkbutton(win, text=f"{label} ({code})", variable=v).pack(anchor="w", padx=22, pady=3)
+
+        def save_checklist() -> None:
+            required = {code for code, var in chk_vars.items() if var.get()}
+            self.overview_svc.save_expected_checklist(cid, required)
+            self.engine.audit.record("EXPECTED_CHECKLIST_UPDATED", "success", client_id=cid, details=f"Required: {sorted(required)}")
+            win.destroy()
+            self.refresh_all()
+            messagebox.showinfo("Saved", f"Expected monthly documents updated for {cname}.")
+
+        btn_f = tk.Frame(win, bg=BG_CARD)
+        btn_f.pack(fill="x", padx=16, pady=14)
+        ttk.Button(btn_f, text="Save Checklist", style="Primary.TButton", command=save_checklist).pack(side="right", padx=(8, 0))
+        ttk.Button(btn_f, text="Cancel", style="Secondary.TButton", command=win.destroy).pack(side="right")
 
     def _on_close(self) -> None:
         if self._auto_sync_after_id is not None:

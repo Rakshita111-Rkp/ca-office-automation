@@ -273,9 +273,33 @@ def _down_v2_phase2_pilot_fields(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TABLE IF EXISTS ca_correction_audit;")
 
 
+# ---------------------------------------------------------------------------
+# Migration V3: Expected-documents checklist per client (Block 1 Dashboard)
+# ---------------------------------------------------------------------------
+def _up_v3_expected_documents(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS expected_documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            client_id TEXT NOT NULL,
+            category_code TEXT NOT NULL,          -- e.g. 01_SALES, 02_PURCHASE, 05_BANK_STATEMENTS
+            label TEXT NOT NULL,
+            expected_monthly INTEGER DEFAULT 1,   -- 1=expected every month, 0=optional
+            updated_at TEXT NOT NULL,
+            UNIQUE(client_id, category_code)
+        );
+        """
+    )
+
+
+def _down_v3_expected_documents(conn: sqlite3.Connection) -> None:
+    conn.execute("DROP TABLE IF EXISTS expected_documents;")
+
+
 MIGRATIONS: List[Tuple[int, str, MigrationFn, MigrationFn]] = [
     (1, "phase3_tally_and_phase4_bank_automation", _up_v1_phase3_4, _down_v1_phase3_4),
     (2, "pilot_phase2_missing_fields_and_correction_audit", _up_v2_phase2_pilot_fields, _down_v2_phase2_pilot_fields),
+    (3, "block1_expected_documents_checklist", _up_v3_expected_documents, _down_v3_expected_documents),
 ]
 
 
