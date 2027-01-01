@@ -18,6 +18,7 @@ from .config import APP_NAME, AppPaths, AppSettings, CATEGORY_LABELS, MONTH_CATE
 from .dashboard_overview import DEFAULT_EXPECTED_CHECKLIST, DashboardOverviewService
 from .folder_manager import format_mmmyy
 from .gst_utils import fy_months_mmmyy, get_default_fy_options, mmmyy_to_fy
+from .pdf_reports import export_available_gst_pdfs, export_bank_recon_pdf
 from .phase2_engine import Phase2Engine
 from .scheduler_helper import (
     get_scheduled_task_status,
@@ -693,6 +694,7 @@ class CAOfficeApp(tk.Tk):
         ttk.Button(bar, text="Draft GSTR-1", style="Success.TButton", command=self._on_draft_gstr1).pack(side="left", padx=(0, 6))
         ttk.Button(bar, text="Draft GSTR-3B", style="Success.TButton", command=self._on_draft_gstr3b).pack(side="left", padx=(0, 6))
         ttk.Button(bar, text="Draft GSTR-9 (FY)", style="Secondary.TButton", command=self._on_draft_gstr9).pack(side="left", padx=(0, 6))
+        ttk.Button(bar, text="Export Draft PDFs", style="Primary.TButton", command=self._on_export_gst_pdfs).pack(side="left", padx=(0, 6))
         ttk.Button(bar, text="Open GST Returns Folder", style="Secondary.TButton", command=lambda: _open_path(self.paths.gst_returns_dir)).pack(side="right")
 
         # Portal & Human Approval Bar (Level 2 — NO auto-filing!)
@@ -834,6 +836,7 @@ class CAOfficeApp(tk.Tk):
         ttk.Button(tbar, text="Import Statement (XLSX/CSV/PDF)...", style="Primary.TButton", command=self._on_import_bank_stmt).pack(side="left", padx=(0, 6))
         ttk.Button(tbar, text="Reconcile Selected", style="Success.TButton", command=self._on_reconcile_bank).pack(side="left", padx=(0, 6))
         ttk.Button(tbar, text="Queue Tally Vouchers", style="Primary.TButton", command=self._on_bank_to_tally).pack(side="left", padx=(0, 6))
+        ttk.Button(tbar, text="Export Recon PDF", style="Secondary.TButton", command=self._on_export_bank_pdf).pack(side="left", padx=(0, 6))
         ttk.Button(tbar, text="Open 07_BANK_STATEMENTS", style="Secondary.TButton", command=lambda: _open_path(self.paths.bank_statements_dir)).pack(side="right")
 
         # Statement summary table
@@ -2389,6 +2392,61 @@ class CAOfficeApp(tk.Tk):
         bfr.pack(fill="x", padx=16, pady=14)
         ttk.Button(bfr, text="Copy & Reassign", style="Primary.TButton", command=do_reassign).pack(side="right", padx=(8, 0))
         ttk.Button(bfr, text="Cancel", style="Secondary.TButton", command=win.destroy).pack(side="right")
+
+    def _on_export_gst_pdfs(self) -> None:
+        cp = self._require_client_period()
+        if not cp:
+            return
+        cid, fy, rp = cp
+        try:
+            client = self.phase2._get_client(cid)
+            pdfs = export_available_gst_pdfs(
+                self.paths.gst_returns_dir, self.paths.reports_dir, cid, client["client_name"], fy, rp
+            )
+            if not pdfs:
+                messagebox.showinfo(
+                    "No Excel Drafts Found",
+                    f"No generated Excel drafts were found yet for {client['client_name']} ({rp}).\n"
+                    "Click Validate Data, Draft GSTR-1, Draft GSTR-3B, Draft GSTR-9, or Import GSTR-2B first.",
+                )
+                return
+            self.engine.audit.record("GST_PDFS_EXPORTED", "success", client_id=cid, details=f"Exported {len(pdfs)} draft PDFs ({rp})")
+            names = "\n".join(f"- {p.name}" for p in pdfs)
+            if messagebox.askyesno(
+                "Draft PDFs Created",
+                f"Exported {len(pdfs)} PDF report(s) stamped 'Draft - not filed':\n{names}\n\n"
+                "Excel files remain the editable versions.\nOpen the folder of the first PDF?",
+            ):
+                _open_path(pdfs[0].parent)
+        except Exception as exc:
+            messagebox.showerror("Could Not Export PDFs", _friendly_error(exc))
+
+    def _on_export_bank_pdf(self) -> None:
+        cp = self._require_client_period()
+        if not cp:
+            return
+        cid, _fy, rp = cp
+        try:
+            client = self.phase2._get_client(cid)
+            matches = [
+                p for p in self.paths.bank_statements_dir.rglob(f"*{cid.upper()}*{rp.upper()}*RECON*.xlsx")
+                if not p.name.startswith("~$")
+            ]
+            if not matches:
+                matches = [
+                    p for p in self.paths.reports_dir.rglob(f"*{cid.upper()}*{rp.upper()}*BANK*.xlsx")
+                    if not p.name.startswith("~$")
+                ]
+            if not matches:
+                messagebox.showinfo("No Bank Recon Excel", f"No bank reconciliation Excel report found yet for {client['client_name']} ({rp}). Run 'Reconcile Selected' first.")
+                return
+            latest = max(matches, key=lambda p: p.stat().st_mtime)
+            pdf = export_bank_recon_pdf(latest, client["client_name"], rp)
+            self.engine.audit.record("BANK_PDF_EXPORTED", "success", client_id=cid, details=str(pdf))
+            if messagebox.askyesno("Bank Recon PDF Ready", f"Saved (stamped 'Draft - not filed'):\n{pdf}\n\nOpen it now?"):
+                _open_path(pdf)
+        except Exception as exc:
+            messagebox.showerror("Could Not Export Bank PDF", _friendly_error(exc))
 
     def _on_close(self) -> None:
         if self._auto_sync_after_id is not None:
