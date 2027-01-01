@@ -11,9 +11,10 @@ STRICT RULES:
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -28,10 +29,47 @@ from .gst_utils import (
     mmmyy_to_mmyyyy,
     resolve_pos_code,
     round2,
+    validate_gstin,
 )
 
-GSTR1_SCHEMA_VERSION_NOTE = "GST3.2.4"  # Reference version; verify latest in GST Offline Tool at gst.gov.in
-B2CL_THRESHOLD = 250000.0  # Inter-state unregistered invoice threshold check (confirm current CBIC notification)
+# Effective 1 Aug 2024 vide Notification No. 12/2024 - Central Tax (Rule 59(4))
+B2CL_THRESHOLD = 100000.0
+# Optional JSON schema version: pass explicitly or set in settings if required by current Offline Tool;
+# never hardcode a stale version string.
+DEFAULT_GSTR1_VERSION: Optional[str] = None
+
+
+def _natural_sort_key(text: str) -> List[Any]:
+    """Natural sort key so 'ST-2' precedes 'ST-10'."""
+    parts = re.split(r"(\d+)", str(text or ""))
+    return [int(p) if p.isdigit() else p.upper() for p in parts]
+
+
+def _split_series_and_num(inum: str) -> Tuple[str, Optional[int]]:
+    """Extract (series_prefix, trailing_integer) for Table 13 grouping & gap checks."""
+    s = (inum or "").strip().upper()
+    m = re.match(r"^(.*?)(\d+)$", s)
+    if not m:
+        return s or "UNNUMBERED", None
+    return (m.group(1) or "NUM"), int(m.group(2))
+
+
+def _is_cancelled_record(rec: Dict[str, Any]) -> bool:
+    """Detect explicitly cancelled invoices/notes without guessing."""
+    sub = str(rec.get("doc_subtype") or "").upper()
+    notes = str(rec.get("notes") or "").upper()
+    itc = str(rec.get("itc_status") or "").upper()
+    return (
+        "CANCEL" in sub
+        or "CANCELLED" in notes
+        or "CANCELED" in notes
+        or "CANCELLED" in itc
+    )
+
+
+def _extract_optional_field(rec: Dict[str, Any], key: str) -> str:
+    val = rec.get(key)
+    return str(val).strip() if val is not None else ""
 
 
 def _header_style(ws, row_idx: int, col_count: int) -> None:
@@ -69,10 +107,19 @@ class GSTReturnPreparer:
     # -----------------------------------------------------------------
     # A. GSTR-1 DRAFT (Excel + GSTN-schema-aligned JSON)
     # -----------------------------------------------------------------
-    def prepare_gstr1(self, client: Dict[str, Any], return_period: str, prev_fy_turnover: float = 0.0, cur_fy_turnover: float = 0.0) -> Dict[str, Any]:
+    def prepare_gstr1(
+        self,
+        client: Dict[str, Any],
+        return_period: str,
+        prev_fy_turnover: float = 0.0,
+        cur_fy_turnover: float = 0.0,
+        schema_version: Optional[str] = DEFAULT_GSTR1_VERSION,
+        write_review_report: bool = False,
+    ) -> Dict[str, Any]:
         cid = client["client_id"]
         cname = client["client_name"]
         client_gstin = (client.get("gstin") or "").strip().upper()
+        client_state = client_gstin[:2] if len(client_gstin) >= 2 and client_gstin[:2].isdigit() else ""
         rp = return_period.upper()
         fy = mmmyy_to_fy(rp)
         fp = mmmyy_to_mmyyyy(rp)
@@ -80,34 +127,324 @@ class GSTReturnPreparer:
         sales = self.db.get_extracted_records(cid, rp, record_type="SALES")
 
         b2b_groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        b2cl_groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         b2cl_rows: List[Dict[str, Any]] = []
         b2cs_map: Dict[tuple, Dict[str, Any]] = {}
+        cdnr_groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         cdnr_rows: List[Dict[str, Any]] = []
+        exp_groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         exp_rows: List[Dict[str, Any]] = []
-        hsn_map: Dict[str, Dict[str, Any]] = {}
+        b2b_recs: List[Dict[str, Any]] = []
+        b2cs_recs: List[Dict[str, Any]] = []
+        unsupported_rows: List[Dict[str, Any]] = []
+
+        # Separate Table 12 HSN accumulators (never double-count B2B vs B2C!)
+        hsn_b2b_map: Dict[tuple, Dict[str, Any]] = {}
+        hsn_b2c_map: Dict[tuple, Dict[str, Any]] = {}
+        missing_hsn_records: List[Dict[str, Any]] = []
+
+        # Validation issues (never silently fix or guess values!)
+        validation_issues: List[Dict[str, Any]] = []
+
+        def _add_issue(doc_name: str, inv_no: str, issue: str, reason: str, action: str, severity: str = "WARNING") -> None:
+            validation_issues.append({
+                "client_name": cname,
+                "financial_year": fy,
+                "return_period": rp,
+                "document_name": doc_name,
+                "invoice_number": inv_no,
+                "detected_issue": issue,
+                "reason": reason,
+                "suggested_action": action,
+                "approval_status": "Pending CA Review",
+                "severity": severity,
+            })
+
+        # Header validation
+        if not client_gstin:
+            _add_issue("CLIENT_MASTER.xlsx", "", "Missing Client GSTIN", "Header GSTIN is blank.", "Enter valid 15-character client GSTIN.", "ERROR")
+        else:
+            ok_cg, msg_cg = validate_gstin(client_gstin)
+            if not ok_cg:
+                _add_issue("CLIENT_MASTER.xlsx", "", "Invalid Client GSTIN", msg_cg, "Correct client GSTIN before portal upload.", "ERROR")
+        if not fp:
+            _add_issue("RETURN_PERIOD", "", "Invalid Return Period", f"Cannot convert '{rp}' to MMYYYY.", "Use MMMYY format (e.g. DEC26).", "ERROR")
+
+        # Track duplicates & Table 13 document series
+        seen_inums: Dict[Tuple[int, str], int] = defaultdict(int)
+        # series_tracker[(doc_num, series_prefix)] -> list of dicts
+        series_tracker: Dict[Tuple[int, str], List[Dict[str, Any]]] = defaultdict(list)
+
+        # Source totals for HSN reconciliation (credit notes negate outward value)
+        src_b2b_totals = {"txval": 0.0, "iamt": 0.0, "camt": 0.0, "samt": 0.0, "csamt": 0.0}
+        src_b2c_totals = {"txval": 0.0, "iamt": 0.0, "camt": 0.0, "samt": 0.0, "csamt": 0.0}
+
+        def _accumulate_hsn(target_map: Dict[tuple, Dict[str, Any]], rec: Dict[str, Any], sign: float, bucket_label: str) -> None:
+            hsn_code = (rec.get("hsn_sac") or "").strip().upper()
+            uqc = _extract_optional_field(rec, "uqc").upper()
+            qty_raw = rec.get("qty")
+            qty_val = float(qty_raw) if qty_raw is not None else 0.0
+            desc = _extract_optional_field(rec, "description") or _extract_optional_field(rec, "asset_description")
+            rt = round2(rec.get("tax_rate") or 0)
+            txval = round2(sign * (rec.get("taxable_value") or 0))
+            iamt = round2(sign * (rec.get("igst") or 0))
+            camt = round2(sign * (rec.get("cgst") or 0))
+            samt = round2(sign * (rec.get("sgst") or 0))
+            csamt = round2(sign * (rec.get("cess") or 0))
+            raw_line_tot = rec.get("invoice_total")
+            line_val = round2(sign * raw_line_tot) if raw_line_tot is not None else round2(txval + iamt + camt + samt + csamt)
+
+            inum = (rec.get("invoice_number") or "").strip()
+            dname = rec.get("document_name", "")
+
+            if not hsn_code:
+                missing_hsn_records.append(rec)
+                _add_issue(
+                    dname, inum, "Missing HSN/SAC Code",
+                    f"{bucket_label} invoice has no HSN/SAC code — NOT fabricated and NOT silently discarded.",
+                    "Enter verified HSN/SAC code (4/6/8 digits per turnover rules) before generating final JSON.",
+                    "ERROR",
+                )
+                return
+
+            # Services (SAC starting with 99) use 'NA' UQC per GSTN rules; goods need actual UQC
+            is_sac = hsn_code.startswith("99")
+            if not uqc:
+                if is_sac:
+                    uqc = "NA"
+                else:
+                    _add_issue(
+                        dname, inum, "Missing UQC",
+                        f"Goods HSN '{hsn_code}' in {bucket_label} is missing Unit Quantity Code (UQC) — NOT guessed.",
+                        "Provide official GSTN UQC (e.g., NOS, PCS, KGS) and quantity before final upload.",
+                        "WARNING",
+                    )
+            if not is_sac and qty_raw is None:
+                _add_issue(
+                    dname, inum, "Missing Quantity",
+                    f"Goods HSN '{hsn_code}' in {bucket_label} has no quantity extracted — NOT invented.",
+                    "Confirm actual quantity from invoice.",
+                    "WARNING",
+                )
+
+            key = (hsn_code, uqc or "", rt)
+            if key not in target_map:
+                entry: Dict[str, Any] = {
+                    "hsn_sc": hsn_code,
+                    "desc": desc[:30] if desc else "",
+                    "uqc": uqc or "",
+                    "qty": 0.0,
+                    "val": 0.0,
+                    "rt": rt,
+                    "txval": 0.0,
+                    "iamt": 0.0,
+                    "camt": 0.0,
+                    "samt": 0.0,
+                    "csamt": 0.0,
+                }
+                target_map[key] = entry
+            target_map[key]["val"] = round2(target_map[key]["val"] + line_val)
+            target_map[key]["txval"] = round2(target_map[key]["txval"] + txval)
+            target_map[key]["iamt"] = round2(target_map[key]["iamt"] + iamt)
+            target_map[key]["camt"] = round2(target_map[key]["camt"] + camt)
+            target_map[key]["samt"] = round2(target_map[key]["samt"] + samt)
+            target_map[key]["csamt"] = round2(target_map[key]["csamt"] + csamt)
+            target_map[key]["qty"] = round2(target_map[key]["qty"] + (sign * qty_val))
 
         for s in sales:
-            txval = round2(s.get("taxable_value") or 0)
+            dname = s.get("document_name", "")
+            inum = (s.get("invoice_number") or "").strip()
+            idt = (s.get("invoice_date") or "").strip()
+            subtype = (s.get("doc_subtype") or "INVOICE").upper()
+            is_cancelled = _is_cancelled_record(s)
+
+            # Determine Table 13 doc_num: 1=Invoices for outward supply, 4=Debit Note, 5=Credit Note
+            if "DEBIT" in subtype:
+                doc_num = 4
+            elif "CREDIT" in subtype:
+                doc_num = 5
+            else:
+                doc_num = 1
+
+            # Record EVERY document (active or cancelled!) in Table 13 doc_issue tracker
+            if inum:
+                prefix, seq_no = _split_series_and_num(inum)
+                series_tracker[(doc_num, prefix)].append({
+                    "inum": inum,
+                    "seq_no": seq_no,
+                    "cancelled": is_cancelled,
+                    "doc_name": dname,
+                })
+                seen_inums[(doc_num, inum.upper())] += 1
+                if seen_inums[(doc_num, inum.upper())] > 1:
+                    _add_issue(
+                        dname, inum, "Duplicate Invoice Number",
+                        f"Document number '{inum}' appears {seen_inums[(doc_num, inum.upper())]} times in GSTR-1 period {rp}.",
+                        "Remove duplicate or confirm cancellation/amendment before upload.",
+                        "ERROR",
+                    )
+            else:
+                _add_issue(dname, "", "Missing Invoice Number", "Document has no invoice/note number.", "Enter exact document number.", "ERROR")
+
+            # Cancelled documents appear in Table 13 count ONLY — excluded from taxable outward tables!
+            if is_cancelled:
+                continue
+
+            # Mandatory field checks (never invent missing values!)
+            if not idt:
+                _add_issue(dname, inum, "Missing Invoice Date", "Invoice/note date is blank.", "Enter DD-MM-YYYY date from source document.", "ERROR")
+
+            raw_tx = s.get("taxable_value")
+            txval = round2(raw_tx or 0)
             camt = round2(s.get("cgst") or 0)
             samt = round2(s.get("sgst") or 0)
             iamt = round2(s.get("igst") or 0)
             csamt = round2(s.get("cess") or 0)
-            val = round2(s.get("invoice_total") or (txval + camt + samt + iamt + csamt))
-            rt = round2(s.get("tax_rate") or 0)
-            pos = resolve_pos_code(s.get("place_of_supply", ""), fallback_gstin=s.get("party_gstin") or client_gstin) or "97"
-            subtype = s.get("doc_subtype", "INVOICE")
-            ctin = (s.get("party_gstin") or "").strip().upper()
-            inum = s.get("invoice_number", "")
-            idt = s.get("invoice_date", "")
-            rchrg = s.get("reverse_charge", "N") or "N"
-            nature = s.get("nature_of_supply", "INTRA")
+            raw_tot = s.get("invoice_total")
+            tax_sum = round2(camt + samt + iamt + csamt)
+            val = round2(raw_tot if raw_tot is not None else (txval + tax_sum))
+            rt_raw = s.get("tax_rate")
+            rt = round2(rt_raw or 0)
+            if raw_tx is None:
+                _add_issue(dname, inum, "Missing Taxable Value", "Taxable value is missing — NOT invented.", "Verify taxable value on original document.", "ERROR")
+            if rt_raw is None and tax_sum > 0:
+                _add_issue(dname, inum, "Missing Tax Rate", "Tax amounts exist but GST rate (%) is missing.", "Enter correct tax rate slab.", "ERROR")
+            if raw_tx is not None and raw_tot is not None and abs(round2(raw_tot - (txval + tax_sum))) > 1.0:
+                _add_issue(
+                    dname, inum, "Tax Calculation / Total Mismatch",
+                    f"Taxable ({txval:,.2f}) + Tax ({tax_sum:,.2f}) = {txval + tax_sum:,.2f} vs Total ({val:,.2f}).",
+                    "Check round-off, discounts, or extraction accuracy.",
+                    "ERROR",
+                )
 
-            # Classify outward supply bucket
+            ctin = (s.get("party_gstin") or "").strip().upper()
+            pos_raw = s.get("place_of_supply", "")
+            pos = resolve_pos_code(pos_raw, fallback_gstin=ctin or client_gstin)
+            if not pos and subtype != "EXPORT":
+                _add_issue(dname, inum, "Missing Place of Supply", "Place of supply could not be determined.", "Enter 2-digit GST State Code.", "ERROR")
+                pos = "97"
+            elif subtype == "EXPORT" and not pos:
+                pos = "96"
+
+            nature = (s.get("nature_of_supply") or "").upper()
+            if not nature or nature == "UNCERTAIN":
+                if subtype == "EXPORT":
+                    nature = "EXPORT"
+                elif pos and client_state:
+                    nature = "INTRA" if pos == client_state else "INTER"
+                elif iamt > 0 and camt == 0 and samt == 0:
+                    nature = "INTER"
+                elif (camt > 0 or samt > 0) and iamt == 0:
+                    nature = "INTRA"
+                else:
+                    _add_issue(dname, inum, "Uncertain Supply Classification", "Cannot classify INTRA vs INTER supply confidently.", "Confirm Place of Supply and tax heads.", "ERROR")
+                    nature = "INTRA"
+
+            # Check IGST vs CGST/SGST consistency
+            if nature == "INTRA" and iamt > 0 and camt == 0 and samt == 0:
+                _add_issue(dname, inum, "Wrong Tax Head (INTRA has IGST)", "Intra-state supply shows IGST instead of CGST+SGST.", "Confirm Place of Supply / tax charged.", "ERROR")
+            if nature == "INTER" and (camt > 0 or samt > 0) and iamt == 0:
+                _add_issue(dname, inum, "Wrong Tax Head (INTER has CGST/SGST)", "Inter-state supply shows CGST/SGST instead of IGST.", "Confirm Place of Supply / tax charged.", "ERROR")
+
+            rchrg = (s.get("reverse_charge") or "N").upper()
+            if rchrg not in ("Y", "N"):
+                rchrg = "N"
+
+            # --- Classify into EXACTLY ONE GSTR-1 section ---
             if subtype == "EXPORT":
                 exp_rows.append(s)
+                exp_typ = "WPAY" if iamt > 0 else "WOPAY"
+                exp_inv: Dict[str, Any] = {
+                    "inum": inum,
+                    "idt": idt,
+                    "val": val,
+                    "itms": [
+                        {"txval": txval, "rt": rt, "iamt": iamt, "csamt": csamt}
+                    ],
+                }
+                sbpcode = _extract_optional_field(s, "sbpcode")
+                sbnum = _extract_optional_field(s, "sbnum")
+                sbdt = _extract_optional_field(s, "sbdt")
+                if sbpcode:
+                    exp_inv["sbpcode"] = sbpcode
+                if sbnum:
+                    exp_inv["sbnum"] = sbnum
+                if sbdt:
+                    exp_inv["sbdt"] = sbdt
+                if not (sbpcode and sbnum and sbdt):
+                    _add_issue(
+                        dname, inum, "Export Shipping Bill Details Missing",
+                        f"Export ({exp_typ}) has no port code / shipping bill number / date stored (required for goods exports).",
+                        "Add sbpcode/sbnum/sbdt in official GST Offline Tool if goods export; ignore only for service exports.",
+                        "WARNING",
+                    )
+                exp_groups[exp_typ].append(exp_inv)
+                src_b2c_totals["txval"] = round2(src_b2c_totals["txval"] + txval)
+                src_b2c_totals["iamt"] = round2(src_b2c_totals["iamt"] + iamt)
+                src_b2c_totals["csamt"] = round2(src_b2c_totals["csamt"] + csamt)
+                _accumulate_hsn(hsn_b2c_map, s, +1.0, "B2C/EXP")
+
             elif subtype in ("CREDIT_NOTE", "DEBIT_NOTE"):
-                cdnr_rows.append(s)
-            elif ctin and len(ctin) == 15:
+                ntty = "C" if subtype == "CREDIT_NOTE" else "D"
+                sign = -1.0 if ntty == "C" else +1.0
+                if ctin:
+                    ok_ctin, msg_ctin = validate_gstin(ctin)
+                    if not ok_ctin:
+                        _add_issue(dname, inum, "Invalid CDNR Recipient GSTIN", msg_ctin, "Verify recipient GSTIN before upload.", "ERROR")
+                    cdnr_rows.append(s)
+                    nt_obj: Dict[str, Any] = {
+                        "ntty": ntty,
+                        "nt_num": inum,
+                        "nt_dt": idt,
+                        "val": val,
+                        "pos": pos,
+                        "rchrg": rchrg,
+                        "inv_typ": "R",
+                        "itms": [
+                            {
+                                "num": 1,
+                                "itm_det": {
+                                    "rt": rt,
+                                    "txval": txval,
+                                    "iamt": iamt,
+                                    "camt": camt,
+                                    "samt": samt,
+                                    "csamt": csamt,
+                                },
+                            }
+                        ],
+                    }
+                    cdnr_groups[ctin].append(nt_obj)
+                    src_b2b_totals["txval"] = round2(src_b2b_totals["txval"] + sign * txval)
+                    src_b2b_totals["iamt"] = round2(src_b2b_totals["iamt"] + sign * iamt)
+                    src_b2b_totals["camt"] = round2(src_b2b_totals["camt"] + sign * camt)
+                    src_b2b_totals["samt"] = round2(src_b2b_totals["samt"] + sign * samt)
+                    src_b2b_totals["csamt"] = round2(src_b2b_totals["csamt"] + sign * csamt)
+                    _accumulate_hsn(hsn_b2b_map, s, sign, "B2B/CDNR")
+                else:
+                    # Unregistered CDN (CDNUR) requires special classification (B2CL/EXPWP/EXPWOP) — flag!
+                    unsupported_rows.append(s)
+                    _add_issue(
+                        dname, inum, "Unregistered Credit/Debit Note (CDNUR)",
+                        "Note has no recipient GSTIN — requires manual CDNUR classification (B2CL / EXPWP / EXPWOP).",
+                        "Confirm and enter manually in GST Offline Tool Table 9B (Unregistered).",
+                        "ERROR",
+                    )
+
+            elif subtype != "INVOICE":
+                unsupported_rows.append(s)
+                _add_issue(
+                    dname, inum, "Unsupported Document Subtype",
+                    f"Subtype '{subtype}' is not automatically mapped in GSTR-1 JSON.",
+                    "Review and report manually in appropriate GSTR-1 table.",
+                    "ERROR",
+                )
+
+            elif ctin:
+                ok_ctin, msg_ctin = validate_gstin(ctin)
+                if not ok_ctin:
+                    _add_issue(dname, inum, "Invalid B2B Customer GSTIN", msg_ctin, "Verify recipient GSTIN before upload.", "ERROR")
+                b2b_recs.append(s)
                 b2b_groups[ctin].append({
                     "inum": inum,
                     "idt": idt,
@@ -129,9 +466,38 @@ class GSTReturnPreparer:
                         }
                     ],
                 })
+                src_b2b_totals["txval"] = round2(src_b2b_totals["txval"] + txval)
+                src_b2b_totals["iamt"] = round2(src_b2b_totals["iamt"] + iamt)
+                src_b2b_totals["camt"] = round2(src_b2b_totals["camt"] + camt)
+                src_b2b_totals["samt"] = round2(src_b2b_totals["samt"] + samt)
+                src_b2b_totals["csamt"] = round2(src_b2b_totals["csamt"] + csamt)
+                _accumulate_hsn(hsn_b2b_map, s, +1.0, "B2B")
+
             elif nature == "INTER" and val > B2CL_THRESHOLD:
                 b2cl_rows.append(s)
+                b2cl_groups[pos].append({
+                    "inum": inum,
+                    "idt": idt,
+                    "val": val,
+                    "itms": [
+                        {
+                            "num": 1,
+                            "itm_det": {
+                                "rt": rt,
+                                "txval": txval,
+                                "iamt": iamt,
+                                "csamt": csamt,
+                            },
+                        }
+                    ],
+                })
+                src_b2c_totals["txval"] = round2(src_b2c_totals["txval"] + txval)
+                src_b2c_totals["iamt"] = round2(src_b2c_totals["iamt"] + iamt)
+                src_b2c_totals["csamt"] = round2(src_b2c_totals["csamt"] + csamt)
+                _accumulate_hsn(hsn_b2c_map, s, +1.0, "B2C/B2CL")
+
             else:
+                b2cs_recs.append(s)
                 sply_ty = "INTER" if nature == "INTER" else "INTRA"
                 key = (sply_ty, pos, rt)
                 if key not in b2cs_map:
@@ -141,45 +507,119 @@ class GSTReturnPreparer:
                 b2cs_map[key]["camt"] = round2(b2cs_map[key]["camt"] + camt)
                 b2cs_map[key]["samt"] = round2(b2cs_map[key]["samt"] + samt)
                 b2cs_map[key]["csamt"] = round2(b2cs_map[key]["csamt"] + csamt)
+                src_b2c_totals["txval"] = round2(src_b2c_totals["txval"] + txval)
+                src_b2c_totals["iamt"] = round2(src_b2c_totals["iamt"] + iamt)
+                src_b2c_totals["camt"] = round2(src_b2c_totals["camt"] + camt)
+                src_b2c_totals["samt"] = round2(src_b2c_totals["samt"] + samt)
+                src_b2c_totals["csamt"] = round2(src_b2c_totals["csamt"] + csamt)
+                _accumulate_hsn(hsn_b2c_map, s, +1.0, "B2C/B2CS")
 
-            # HSN/SAC summary
-            hsn_code = (s.get("hsn_sac") or "MISSING").strip()
-            if hsn_code not in hsn_map:
-                hsn_map[hsn_code] = {"hsn_sc": hsn_code, "desc": "", "uqc": "OTH", "qty": 0, "val": 0.0, "txval": 0.0, "iamt": 0.0, "camt": 0.0, "samt": 0.0, "csamt": 0.0}
-            hsn_map[hsn_code]["val"] = round2(hsn_map[hsn_code]["val"] + val)
-            hsn_map[hsn_code]["txval"] = round2(hsn_map[hsn_code]["txval"] + txval)
-            hsn_map[hsn_code]["iamt"] = round2(hsn_map[hsn_code]["iamt"] + iamt)
-            hsn_map[hsn_code]["camt"] = round2(hsn_map[hsn_code]["camt"] + camt)
-            hsn_map[hsn_code]["samt"] = round2(hsn_map[hsn_code]["samt"] + samt)
-            hsn_map[hsn_code]["csamt"] = round2(hsn_map[hsn_code]["csamt"] + csamt)
+        # Build JSON sections (omit empty sections — never emit fabricated records!)
+        b2b_json = [
+            {"ctin": ctin, "inv": sorted(invs, key=lambda x: _natural_sort_key(x["inum"]))}
+            for ctin, invs in sorted(b2b_groups.items())
+        ]
+        b2cl_json = [
+            {"pos": pos_c, "inv": sorted(invs, key=lambda x: _natural_sort_key(x["inum"]))}
+            for pos_c, invs in sorted(b2cl_groups.items())
+        ]
+        b2cs_json = []
+        for row in sorted(b2cs_map.values(), key=lambda x: (x["sply_ty"], x["pos"], x["rt"])):
+            if row["sply_ty"] == "INTRA":
+                b2cs_json.append({
+                    "sply_ty": "INTRA", "pos": row["pos"], "typ": row["typ"], "rt": row["rt"],
+                    "txval": row["txval"], "camt": row["camt"], "samt": row["samt"], "csamt": row["csamt"],
+                })
+            else:
+                b2cs_json.append({
+                    "sply_ty": "INTER", "pos": row["pos"], "typ": row["typ"], "rt": row["rt"],
+                    "txval": row["txval"], "iamt": row["iamt"], "csamt": row["csamt"],
+                })
+        cdnr_json = [
+            {"ctin": ctin, "nt": sorted(nts, key=lambda x: _natural_sort_key(x["nt_num"]))}
+            for ctin, nts in sorted(cdnr_groups.items())
+        ]
+        exp_json = [
+            {"exp_typ": etyp, "inv": sorted(invs, key=lambda x: _natural_sort_key(x["inum"]))}
+            for etyp, invs in sorted(exp_groups.items())
+        ]
 
-        # Build official-schema-aligned GSTR-1 JSON
-        b2b_json = [{"ctin": ctin, "inv": invs} for ctin, invs in sorted(b2b_groups.items())]
-        b2cs_json = list(b2cs_map.values())
-        hsn_data = []
-        for idx, h in enumerate(sorted(hsn_map.values(), key=lambda x: x["hsn_sc"]), start=1):
-            if h["hsn_sc"] == "MISSING":
-                continue
-            hsn_data.append({"num": idx, **h})
+        # Table 12: Separate HSN B2B & B2C arrays (NEVER legacy hsn.data!)
+        def _finalize_hsn(hmap: Dict[tuple, Dict[str, Any]]) -> List[Dict[str, Any]]:
+            out = []
+            for idx, entry in enumerate(
+                sorted(hmap.values(), key=lambda x: (x["hsn_sc"], x.get("uqc", ""), x["rt"])),
+                start=1,
+            ):
+                out.append({"num": idx, **entry})
+            return out
 
-        inums = sorted(s["invoice_number"] for s in sales if s.get("invoice_number"))
+        hsn_b2b_json = _finalize_hsn(hsn_b2b_map)
+        hsn_b2c_json = _finalize_hsn(hsn_b2c_map)
+
+        # Reconcile HSN summary totals vs corresponding invoice-level source totals
+        def _check_hsn_recon(label: str, hlist: List[Dict[str, Any]], src: Dict[str, float]) -> Dict[str, Any]:
+            ht = {k: round2(sum(r.get(k, 0.0) for r in hlist)) for k in ("txval", "iamt", "camt", "samt", "csamt")}
+            diffs = {k: round2(src[k] - ht[k]) for k in ht if abs(src[k] - ht[k]) > 0.05}
+            if diffs:
+                _add_issue(
+                    f"HSN_{label}", "", f"HSN {label} Reconciliation Mismatch",
+                    f"HSN {label} totals do not match source invoices. Differences: {diffs}",
+                    "Fill missing HSN/SAC codes or verify invoice tax breakup before portal upload.",
+                    "ERROR",
+                )
+            return {"source": src, "hsn": ht, "diffs": diffs, "balanced": len(diffs) == 0}
+
+        hsn_b2b_recon = _check_hsn_recon("B2B", hsn_b2b_json, src_b2b_totals)
+        hsn_b2c_recon = _check_hsn_recon("B2C", hsn_b2c_json, src_b2c_totals)
+
+        # Table 13: doc_issue with natural numeric sorting, multi-series support, real cancelled count & gap checks
+        doc_det_by_type: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+        for (doc_num, series_prefix), recs in sorted(series_tracker.items()):
+            ordered = sorted(recs, key=lambda r: _natural_sort_key(r["inum"]))
+            # Deduplicate counts ONLY by unique serial number for from/to; flag duplicates separately
+            unique_by_num: Dict[str, Dict[str, Any]] = {}
+            for r in ordered:
+                key = r["inum"].upper()
+                if key not in unique_by_num:
+                    unique_by_num[key] = r
+                elif r["cancelled"]:
+                    unique_by_num[key]["cancelled"] = True
+
+            uniq_ordered = sorted(unique_by_num.values(), key=lambda r: _natural_sort_key(r["inum"]))
+            totnum = len(uniq_ordered)
+            cancel_cnt = sum(1 for r in uniq_ordered if r["cancelled"])
+            net_issue = totnum - cancel_cnt
+
+            # Detect missing serial gaps within purely sequential numeric series
+            seq_nums = sorted({r["seq_no"] for r in uniq_ordered if r["seq_no"] is not None})
+            if len(seq_nums) >= 2:
+                expected_span = (seq_nums[-1] - seq_nums[0]) + 1
+                if expected_span > len(seq_nums):
+                    missing_cnt = expected_span - len(seq_nums)
+                    _add_issue(
+                        f"DOC_SERIES_{series_prefix}", f"{uniq_ordered[0]['inum']}..{uniq_ordered[-1]['inum']}",
+                        "Missing Document Numbers in Series",
+                        f"Series '{series_prefix}' has {missing_cnt} missing serial number(s) between {uniq_ordered[0]['inum']} and {uniq_ordered[-1]['inum']}.",
+                        "Confirm whether those serials were cancelled, unused, or missing from collected emails.",
+                        "WARNING",
+                    )
+
+            doc_det_by_type[doc_num].append({
+                "num": len(doc_det_by_type[doc_num]) + 1,
+                "from": uniq_ordered[0]["inum"],
+                "to": uniq_ordered[-1]["inum"],
+                "totnum": totnum,
+                "cancel": cancel_cnt,
+                "net_issue": net_issue,
+            })
+
         doc_issue = {}
-        if inums:
+        if doc_det_by_type:
             doc_issue = {
                 "doc_det": [
-                    {
-                        "doc_num": 1,
-                        "docs": [
-                            {
-                                "num": 1,
-                                "from": inums[0],
-                                "to": inums[-1],
-                                "totnum": len(inums),
-                                "cancel": 0,
-                                "net_issue": len(inums),
-                            }
-                        ],
-                    }
+                    {"doc_num": dnum, "docs": docs}
+                    for dnum, docs in sorted(doc_det_by_type.items())
                 ]
             }
 
@@ -188,14 +628,26 @@ class GSTReturnPreparer:
             "fp": fp,
             "gt": round2(prev_fy_turnover),
             "cur_gt": round2(cur_fy_turnover),
-            "version": GSTR1_SCHEMA_VERSION_NOTE,
         }
+        if schema_version:
+            payload["version"] = schema_version
         if b2b_json:
             payload["b2b"] = b2b_json
+        if b2cl_json:
+            payload["b2cl"] = b2cl_json
         if b2cs_json:
             payload["b2cs"] = b2cs_json
-        if hsn_data:
-            payload["hsn"] = {"data": hsn_data}
+        if cdnr_json:
+            payload["cdnr"] = cdnr_json
+        if exp_json:
+            payload["exp"] = exp_json
+        hsn_obj: Dict[str, Any] = {}
+        if hsn_b2b_json:
+            hsn_obj["hsn_b2b"] = hsn_b2b_json
+        if hsn_b2c_json:
+            hsn_obj["hsn_b2c"] = hsn_b2c_json
+        if hsn_obj:
+            payload["hsn"] = hsn_obj
         if doc_issue:
             payload["doc_issue"] = doc_issue
 
@@ -203,14 +655,22 @@ class GSTReturnPreparer:
         json_path = out_dir / f"{cid}_{rp}_GSTR1_UPLOAD.json"
         json_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
-        # Write Human-Review Excel Draft
+        # Optionally write GSTR-1 issues to GST_REVIEW_REPORT.xlsx (without touching DB schema)
+        review_report_path = ""
+        if write_review_report and validation_issues:
+            from .gst_validator import _write_review_workbook
+            rep = self.paths.reports_dir / "GST_REVIEW_REPORT.xlsx"
+            existing_db_issues = self.db.get_gst_validation_issues()
+            review_report_path = str(_write_review_workbook(rep, existing_db_issues + validation_issues, "All Clients"))
+
+        # Write Human-Review Excel Draft (preserves all existing sheets + adds B2CL, EXP, CDNR, DOC_ISSUE)
         xlsx_path = out_dir / f"{cid}_{rp}_GSTR1_DRAFT.xlsx"
         wb = openpyxl.Workbook()
         ws = wb.active
         ws.title = "SUMMARY"
         ws["A1"] = f"GSTR-1 DRAFT SUMMARY — {cname} ({client_gstin or 'GSTIN MISSING'}) — {rp}"
         ws["A1"].font = Font(name="Calibri", size=13, bold=True, color="1B4F72")
-        ws["A2"] = "DRAFT ONLY — Validate in official GST Offline Tool (gst.gov.in) and obtain CA approval before upload/filing."
+        ws["A2"] = "DRAFT ONLY — Validate in official GST Returns Offline Tool (gst.gov.in) and obtain CA approval before upload/filing."
         ws["A2"].font = Font(italic=True, color="B03A2E")
         ws.append([])
         ws.append(["Section", "Records", "Taxable Value", "IGST", "CGST", "SGST", "Cess"])
@@ -226,14 +686,15 @@ class GSTReturnPreparer:
                 round2(sum(r.get("cess") or 0 for r in recs)),
             )
 
-        b2b_recs = [s for s in sales if (s.get("party_gstin") or "").strip() and s.get("doc_subtype") == "INVOICE"]
-        b2cs_recs = [s for s in sales if not (s.get("party_gstin") or "").strip() and s.get("doc_subtype") == "INVOICE" and s not in b2cl_rows]
+        active_sales = [s for s in sales if not _is_cancelled_record(s)]
         ws.append(["B2B Invoices (Table 4)", *_sum_recs(b2b_recs)])
-        ws.append(["B2CL Invoices (Table 5)", *_sum_recs(b2cl_rows)])
+        ws.append(["B2CL Invoices > Rs.1L (Table 5)", *_sum_recs(b2cl_rows)])
         ws.append(["B2CS Supplies (Table 7)", *_sum_recs(b2cs_recs)])
-        ws.append(["Credit/Debit Notes (Table 9B)", *_sum_recs(cdnr_rows)])
+        ws.append(["Credit/Debit Notes Reg. (Table 9B)", *_sum_recs(cdnr_rows)])
         ws.append(["Exports (Table 6A)", *_sum_recs(exp_rows)])
-        ws.append(["TOTAL OUTWARD", *_sum_recs(sales)])
+        if unsupported_rows:
+            ws.append(["Flagged / Unsupported (Review Req.)", *_sum_recs(unsupported_rows)])
+        ws.append(["TOTAL ACTIVE OUTWARD", *_sum_recs(active_sales)])
         _autosize(ws, 7)
 
         # B2B sheet
@@ -245,42 +706,98 @@ class GSTReturnPreparer:
             b2b_ws.append([s["party_gstin"], s["party_name"], s["invoice_number"], s["invoice_date"], s["place_of_supply"], s["reverse_charge"], s["tax_rate"], s["taxable_value"], s["igst"], s["cgst"], s["sgst"], s["cess"], s["invoice_total"]])
         _autosize(b2b_ws, len(b2b_headers))
 
+        # B2CL sheet
+        b2cl_ws = wb.create_sheet("B2CL")
+        b2cl_headers = ["POS", "Customer Name", "Invoice No", "Invoice Date", "Rate %", "Taxable Value", "IGST", "Cess", "Invoice Total"]
+        b2cl_ws.append(b2cl_headers)
+        _header_style(b2cl_ws, 1, len(b2cl_headers))
+        for s in b2cl_rows:
+            b2cl_ws.append([s["place_of_supply"], s["party_name"], s["invoice_number"], s["invoice_date"], s["tax_rate"], s["taxable_value"], s["igst"], s["cess"], s["invoice_total"]])
+        _autosize(b2cl_ws, len(b2cl_headers))
+
         # B2CS sheet
         b2cs_ws = wb.create_sheet("B2CS")
         b2cs_headers = ["Supply Type", "POS", "Type", "Rate %", "Taxable Value", "IGST", "CGST", "SGST", "Cess"]
         b2cs_ws.append(b2cs_headers)
         _header_style(b2cs_ws, 1, len(b2cs_headers))
-        for row in b2cs_json:
+        for row in b2cs_map.values():
             b2cs_ws.append([row["sply_ty"], row["pos"], row["typ"], row["rt"], row["txval"], row["iamt"], row["camt"], row["samt"], row["csamt"]])
         _autosize(b2cs_ws, len(b2cs_headers))
 
-        # HSN sheet
+        # CDNR sheet
+        cdnr_ws = wb.create_sheet("CDNR")
+        cdnr_headers = ["Recipient GSTIN", "Note Type", "Note No", "Note Date", "POS", "Rate %", "Taxable Value", "IGST", "CGST", "SGST", "Cess", "Note Value"]
+        cdnr_ws.append(cdnr_headers)
+        _header_style(cdnr_ws, 1, len(cdnr_headers))
+        for s in cdnr_rows:
+            ntty = "C" if (s.get("doc_subtype") or "").upper() == "CREDIT_NOTE" else "D"
+            cdnr_ws.append([s["party_gstin"], ntty, s["invoice_number"], s["invoice_date"], s["place_of_supply"], s["tax_rate"], s["taxable_value"], s["igst"], s["cgst"], s["sgst"], s["cess"], s["invoice_total"]])
+        _autosize(cdnr_ws, len(cdnr_headers))
+
+        # EXP sheet
+        exp_ws = wb.create_sheet("EXP")
+        exp_headers = ["Export Type", "Invoice No", "Invoice Date", "Rate %", "Taxable Value", "IGST", "Cess", "Invoice Value"]
+        exp_ws.append(exp_headers)
+        _header_style(exp_ws, 1, len(exp_headers))
+        for s in exp_rows:
+            et = "WPAY" if (s.get("igst") or 0) > 0 else "WOPAY"
+            exp_ws.append([et, s["invoice_number"], s["invoice_date"], s["tax_rate"], s["taxable_value"], s["igst"], s["cess"], s["invoice_total"]])
+        _autosize(exp_ws, len(exp_headers))
+
+        # HSN_SAC sheet (preserves existing tab name, now shows B2B/B2C split clearly!)
         hsn_ws = wb.create_sheet("HSN_SAC")
-        hsn_headers = ["HSN/SAC", "UQC", "Qty", "Total Value", "Taxable Value", "IGST", "CGST", "SGST", "Cess"]
+        hsn_headers = ["Bucket", "HSN/SAC", "UQC", "Qty", "Rate %", "Taxable Value", "IGST", "CGST", "SGST", "Cess"]
         hsn_ws.append(hsn_headers)
         _header_style(hsn_ws, 1, len(hsn_headers))
-        for h in hsn_map.values():
-            hsn_ws.append([h["hsn_sc"], h["uqc"], h["qty"], h["val"], h["txval"], h["iamt"], h["camt"], h["samt"], h["csamt"]])
+        for h in hsn_b2b_json:
+            hsn_ws.append(["B2B", h["hsn_sc"], h.get("uqc", ""), h.get("qty", 0), h["rt"], h["txval"], h["iamt"], h["camt"], h["samt"], h["csamt"]])
+        for h in hsn_b2c_json:
+            hsn_ws.append(["B2C", h["hsn_sc"], h.get("uqc", ""), h.get("qty", 0), h["rt"], h["txval"], h["iamt"], h["camt"], h["samt"], h["csamt"]])
+        for rec in missing_hsn_records:
+            hsn_ws.append(["MISSING_HSN_REVIEW", "", "", "", rec.get("tax_rate"), rec.get("taxable_value"), rec.get("igst"), rec.get("cgst"), rec.get("sgst"), rec.get("cess")])
         _autosize(hsn_ws, len(hsn_headers))
+
+        # DOC_ISSUE sheet
+        doc_ws = wb.create_sheet("DOC_ISSUE")
+        doc_headers = ["Doc Num", "From", "To", "Total Issued", "Cancelled", "Net Issued"]
+        doc_ws.append(doc_headers)
+        _header_style(doc_ws, 1, len(doc_headers))
+        for blk in doc_issue.get("doc_det", []):
+            for d in blk["docs"]:
+                doc_ws.append([blk["doc_num"], d["from"], d["to"], d["totnum"], d["cancel"], d["net_issue"]])
+        _autosize(doc_ws, len(doc_headers))
 
         wb.save(xlsx_path)
 
+        status_note = (
+            f"{len(sales)} record(s) processed ({len(validation_issues)} validation issue(s)). "
+            "Must validate JSON in official GST Returns Offline Tool before upload."
+        )
         self.db.upsert_gst_return_status({
             "client_id": cid,
             "financial_year": fy,
             "return_period": rp,
             "return_type": "GSTR1",
-            "prep_status": "Draft Prepared",
+            "prep_status": "Draft Prepared" if not any(i["severity"] == "ERROR" for i in validation_issues) else "Draft (Review Errors)",
             "recon_status": "N/A",
             "approval_status": "Pending Approval",
             "portal_upload_status": "Not Uploaded",
             "filing_status": "Not Filed",
             "output_file": str(xlsx_path),
             "json_file": str(json_path),
-            "notes": f"{len(sales)} outward invoice(s) drafted. Requires GST Offline Tool validation & CA approval.",
+            "notes": status_note,
         })
 
-        return {"excel_path": str(xlsx_path), "json_path": str(json_path), "record_count": len(sales), "payload": payload}
+        return {
+            "excel_path": str(xlsx_path),
+            "json_path": str(json_path),
+            "record_count": len(sales),
+            "payload": payload,
+            "validation_issues": validation_issues,
+            "hsn_reconciliation": {"b2b": hsn_b2b_recon, "b2c": hsn_b2c_recon},
+            "missing_hsn_count": len(missing_hsn_records),
+            "review_report_path": review_report_path,
+        }
 
     # -----------------------------------------------------------------
     # B. GSTR-3B DRAFT (Excel — uncertain ITC strictly excluded!)
@@ -298,10 +815,19 @@ class GSTReturnPreparer:
             if r["record_type"] in ("PURCHASE", "FIXED_ASSET", "EXPENSE")
         ]
 
-        # Table 3.1 Outward supplies
-        out_taxable = [s for s in sales if s.get("doc_subtype") != "EXPORT" and (s.get("tax_rate") or 0) > 0]
+        # Table 3.1 Outward supplies (never silently drop taxable rows where tax_rate wasn't extracted!)
+        out_taxable = [
+            s for s in sales
+            if s.get("doc_subtype") != "EXPORT"
+            and ((s.get("tax_rate") or 0) > 0 or ((s.get("cgst") or 0) + (s.get("sgst") or 0) + (s.get("igst") or 0) + (s.get("cess") or 0)) > 0)
+        ]
         out_zero = [s for s in sales if s.get("doc_subtype") == "EXPORT"]
-        out_nil = [s for s in sales if s.get("doc_subtype") != "EXPORT" and (s.get("tax_rate") or 0) == 0 and (s.get("cgst") or 0) + (s.get("sgst") or 0) + (s.get("igst") or 0) == 0]
+        out_nil = [
+            s for s in sales
+            if s.get("doc_subtype") != "EXPORT"
+            and (s.get("tax_rate") or 0) == 0
+            and ((s.get("cgst") or 0) + (s.get("sgst") or 0) + (s.get("igst") or 0) + (s.get("cess") or 0)) == 0
+        ]
         inward_rcm = [r for r in itc_recs if r.get("reverse_charge") == "Y"]
 
         def sums(rows):

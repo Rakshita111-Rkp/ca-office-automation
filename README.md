@@ -9,7 +9,7 @@ A complete local-first Windows 11 desktop application for Chartered Accountant o
 
 ## Quick Start
 
-See [INSTALLATION.md](INSTALLATION.md), [SETUP_GUIDE.md](SETUP_GUIDE.md), [SECURITY.md](SECURITY.md), and [BACKUP_AND_RESTORE.md](BACKUP_AND_RESTORE.md).
+See [INSTALLATION.md](INSTALLATION.md), [SETUP_GUIDE.md](SETUP_GUIDE.md), [PHASE2_GUIDE.md](PHASE2_GUIDE.md), [SECURITY.md](SECURITY.md), and [BACKUP_AND_RESTORE.md](BACKUP_AND_RESTORE.md).
 
 ```powershell
 pip install -r requirements.txt

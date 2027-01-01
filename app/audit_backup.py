@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import csv
 import logging
+import sqlite3
+import tempfile
 import zipfile
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
@@ -12,6 +14,7 @@ from typing import Optional
 
 from .config import AppPaths
 from .database import Database, utc_now_iso
+from .security import redact_sensitive_text
 
 AUDIT_CSV_HEADERS = [
     "Timestamp",
@@ -67,6 +70,11 @@ class AuditLogger:
         destination_path: str = "",
         details: str = "",
     ) -> None:
+        # Redact any accidental tokens/secrets/passwords before persisting anywhere
+        safe_source_id = redact_sensitive_text(source_id)
+        safe_dest = redact_sensitive_text(destination_path)
+        safe_details = redact_sensitive_text(details)
+
         # 1. SQLite audit_events table
         self.db.log_audit(
             event_type=event_type,
@@ -74,9 +82,9 @@ class AuditLogger:
             source=source,
             client_id=client_id,
             filename=filename,
-            source_id=source_id,
-            destination_path=destination_path,
-            details=details,
+            source_id=safe_source_id,
+            destination_path=safe_dest,
+            details=safe_details,
         )
 
         # 2. Append-only CSV log
@@ -94,9 +102,9 @@ class AuditLogger:
                     source,
                     client_id,
                     filename,
-                    source_id,
-                    destination_path,
-                    details,
+                    safe_source_id,
+                    safe_dest,
+                    safe_details,
                 ]
             )
 
@@ -110,8 +118,8 @@ class AuditLogger:
             source,
             client_id,
             filename,
-            destination_path,
-            details,
+            safe_dest,
+            safe_details,
         )
 
 
@@ -145,11 +153,36 @@ class BackupManager:
         ]
 
         included = 0
-        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for src_path, arc_name in candidates:
-                if src_path.exists():
-                    zf.write(src_path, arcname=arc_name)
-                    included += 1
+        temp_db_snapshot: Optional[Path] = None
+        try:
+            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for src_path, arc_name in candidates:
+                    if not src_path.exists():
+                        continue
+                    if src_path == self.paths.db_file:
+                        # Use SQLite online backup API so WAL-mode frames are safely included
+                        fd, tmp_name = tempfile.mkstemp(prefix="ca_bk_snap_", suffix=".db")
+                        import os
+                        os.close(fd)
+                        temp_db_snapshot = Path(tmp_name)
+                        src_conn = sqlite3.connect(str(src_path), timeout=30)
+                        dst_conn = sqlite3.connect(str(temp_db_snapshot), timeout=30)
+                        try:
+                            src_conn.backup(dst_conn)
+                        finally:
+                            dst_conn.close()
+                            src_conn.close()
+                        zf.write(temp_db_snapshot, arcname=arc_name)
+                        included += 1
+                    else:
+                        zf.write(src_path, arcname=arc_name)
+                        included += 1
+        finally:
+            if temp_db_snapshot and temp_db_snapshot.exists():
+                try:
+                    temp_db_snapshot.unlink()
+                except Exception:
+                    pass
 
         # Prune old backups cleanly
         backups = sorted(

@@ -69,6 +69,15 @@ class SyncEngine:
         if not gst_review_file.exists():
             from .gst_validator import _write_review_workbook
             _write_review_workbook(gst_review_file, self.db.get_gst_validation_issues(), "All Clients")
+        # Clean orphaned temporary staging files older than 2 hours left after a hard crash
+        try:
+            import time
+            cutoff = time.time() - 7200
+            for stale in self.paths.staging_dir.glob("*"):
+                if stale.is_file() and stale.stat().st_mtime < cutoff:
+                    stale.unlink(missing_ok=True)
+        except Exception:
+            pass
 
     def process_collected_item(
         self,

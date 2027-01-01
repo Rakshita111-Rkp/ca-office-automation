@@ -648,11 +648,15 @@ class TallyManager:
 
         verified_name = matched_co["name"] if matched_co else company_name
 
-        # Optional live ledger availability verification inside TallyPrime
+        # Live ledger availability verification inside TallyPrime (fail closed — never skip silently!)
         live_ledger_set: Optional[set[str]] = None
         if verify_live_ledgers:
-            ok_led, ledgers, _led_err = fetch_company_ledgers(cfg["host"], cfg["port"], verified_name, cfg["timeout_seconds"])
-            if ok_led and ledgers:
+            ok_led, ledgers, led_err = fetch_company_ledgers(cfg["host"], cfg["port"], verified_name, cfg["timeout_seconds"])
+            if not ok_led:
+                err_msg = f"Cannot verify live ledgers in Tally company '{verified_name}': {led_err}"
+                self.audit.record("TALLY_LEDGER_CHECK_FAILED", "failed", client_id=client_id, details=err_msg)
+                return {"imported": 0, "failed": 0, "blocked": 0, "error": err_msg, "report_paths": []}
+            if ledgers:
                 live_ledger_set = {ld["name"].strip().lower() for ld in ledgers}
 
         # Select eligible vouchers

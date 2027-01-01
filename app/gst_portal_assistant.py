@@ -24,7 +24,7 @@ GST_OFFLINE_TOOLS_URL = "https://www.gst.gov.in/download/returns"
 
 
 def validate_gstr1_json_structure(json_path: Path | str) -> Tuple[bool, List[str]]:
-    """Pre-upload structural check for generated GSTR-1 JSON payload."""
+    """Pre-upload structural check for generated GSTR-1 JSON payload (b2b, b2cl, b2cs, cdnr, exp, hsn, doc_issue)."""
     p = Path(json_path)
     errors: List[str] = []
     if not p.exists():
@@ -43,17 +43,66 @@ def validate_gstr1_json_structure(json_path: Path | str) -> Tuple[bool, List[str
     if len(fp) != 6 or not fp.isdigit() or not (1 <= int(fp[:2]) <= 12):
         errors.append(f"Header 'fp' (return period) must be MMYYYY (found '{fp}').")
 
-    for section in ("b2b",):
-        for grp in data.get(section) or []:
-            ctin = grp.get("ctin", "")
-            ok_c, msg_c = validate_gstin(ctin)
-            if not ok_c:
-                errors.append(f"B2B customer GSTIN invalid: {msg_c}")
-            for inv in grp.get("inv") or []:
-                if not inv.get("inum"):
-                    errors.append(f"B2B invoice for {ctin} missing invoice number ('inum').")
-                if not inv.get("idt"):
-                    errors.append(f"B2B invoice {inv.get('inum')} missing invoice date ('idt').")
+    # B2B
+    for grp in data.get("b2b") or []:
+        ctin = grp.get("ctin", "")
+        ok_c, msg_c = validate_gstin(ctin)
+        if not ok_c:
+            errors.append(f"B2B customer GSTIN invalid: {msg_c}")
+        for inv in grp.get("inv") or []:
+            if not inv.get("inum"):
+                errors.append(f"B2B invoice for {ctin} missing 'inum'.")
+            if not inv.get("idt"):
+                errors.append(f"B2B invoice {inv.get('inum')} missing 'idt'.")
+
+    # B2CL
+    for grp in data.get("b2cl") or []:
+        if not grp.get("pos"):
+            errors.append("B2CL group missing 'pos'.")
+        for inv in grp.get("inv") or []:
+            if not inv.get("inum") or not inv.get("idt"):
+                errors.append(f"B2CL invoice in POS {grp.get('pos')} missing 'inum' or 'idt'.")
+
+    # B2CS (enforce INTRA has no iamt; INTER has no camt/samt)
+    for row in data.get("b2cs") or []:
+        sply = row.get("sply_ty")
+        if sply == "INTRA" and "iamt" in row:
+            errors.append(f"B2CS INTRA POS {row.get('pos')} must not include 'iamt'.")
+        if sply == "INTER" and ("camt" in row or "samt" in row):
+            errors.append(f"B2CS INTER POS {row.get('pos')} must not include 'camt'/'samt'.")
+
+    # CDNR
+    for grp in data.get("cdnr") or []:
+        ctin = grp.get("ctin", "")
+        ok_c, msg_c = validate_gstin(ctin)
+        if not ok_c:
+            errors.append(f"CDNR recipient GSTIN invalid: {msg_c}")
+        for nt in grp.get("nt") or []:
+            if nt.get("ntty") not in ("C", "D"):
+                errors.append(f"CDNR note {nt.get('nt_num')} invalid 'ntty': {nt.get('ntty')}.")
+            if not nt.get("nt_num") or not nt.get("nt_dt"):
+                errors.append(f"CDNR note for {ctin} missing 'nt_num' or 'nt_dt'.")
+
+    # EXP
+    for grp in data.get("exp") or []:
+        if grp.get("exp_typ") not in ("WPAY", "WOPAY"):
+            errors.append(f"EXP group invalid 'exp_typ': {grp.get('exp_typ')}.")
+        for inv in grp.get("inv") or []:
+            if not inv.get("inum") or not inv.get("idt"):
+                errors.append(f"EXP invoice missing 'inum' or 'idt'.")
+
+    # HSN (disallow legacy hsn.data; enforce hsn_b2b / hsn_b2c)
+    hsn = data.get("hsn")
+    if isinstance(hsn, dict) and "data" in hsn:
+        errors.append("HSN uses legacy 'hsn.data' — must use 'hsn_b2b' and 'hsn_b2c'.")
+
+    # Table 13 doc_issue math check
+    doc_issue = data.get("doc_issue")
+    if isinstance(doc_issue, dict):
+        for blk in doc_issue.get("doc_det") or []:
+            for d in blk.get("docs") or []:
+                if int(d.get("totnum", 0)) - int(d.get("cancel", 0)) != int(d.get("net_issue", -1)):
+                    errors.append(f"doc_issue {d.get('from')}..{d.get('to')}: totnum - cancel != net_issue.")
 
     return len(errors) == 0, errors
 
