@@ -20,12 +20,14 @@ TEST_SAMPLES/
 
 # Production database, staging & encrypted credential vault
 data/
+backups_local/
 *.db
 *.db-wal
 *.db-shm
 *.sqlite
 *.sqlite3
 *.dpapi
+*.xlsm
 
 # Secrets, OAuth credentials, tokens & local environment files
 .env
@@ -52,6 +54,7 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .venv/
+.test_venv/
 venv/
 .pytest_cache/
 
