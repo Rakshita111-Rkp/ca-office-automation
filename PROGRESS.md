@@ -11,4 +11,4 @@ All new blocks below are marked **UNTESTED** (no tests run per instructions).
 | Block 4: Scanned Documents | Done (UNTESTED) | Local Tesseract TSV OCR + confidence scoring (<70% flagged for review) + `OCR_SETUP.md` (Tesseract not installed on this laptop) |
 | Block 5: Accounting Flow | Done (UNTESTED) | Verified Sales/Purchase/Expense/Fixed Asset/Bank reach Tally queue; closed gap so `reject_voucher()` logs to `tally_import_history` + `06_TALLY_ERRORS` + added GUI Reject button |
 | Block 6: WhatsApp (Manual) | Done (UNTESTED) | Per-client `Import WhatsApp Files...` reusing `SyncEngine.process_collected_item` (source = `WhatsApp manual`); also fixed `compute_sha256` call in Block 2 reassign handler |
-| Block 7: Move to Another Laptop | In progress | Setup script, migration guide, remove hardcoded paths |
+| Block 7: Move to Another Laptop | Done (UNTESTED) | Removed hardcoded email default in `app/config.py`, added `scripts/setup_new_laptop.ps1` + `MIGRATION_GUIDE.md` |

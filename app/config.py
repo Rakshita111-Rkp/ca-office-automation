@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Dict, List
 
 APP_NAME = "CA Office Document Automation"
-DEFAULT_EMAIL_ACCOUNT = "hackerkp76@gmail.com"
+DEFAULT_EMAIL_ACCOUNT = os.environ.get("CA_DEFAULT_EMAIL_ACCOUNT", "")
 
 # Default local storage path (strictly local, avoids OneDrive cloud sync for client confidentiality)
 DEFAULT_ROOT_DIR = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Documents" / "CA_OFFICE_AUTOMATION"
