@@ -611,12 +611,34 @@ class TallyManager:
         )
         return True, "Voucher approved."
 
-    def reject_voucher(self, voucher_id: int, reason: str = "") -> None:
+    def reject_voucher(self, voucher_id: int, reason: str = "", rejected_by: str = "CA User") -> Tuple[bool, str]:
+        """Reject a voucher, record it in import history & audit log, and export to 06_TALLY_ERRORS."""
         with self.db.connect() as conn:
+            row = conn.execute("SELECT * FROM tally_vouchers WHERE id = ?", (voucher_id,)).fetchone()
+            if not row:
+                return False, "Voucher not found."
+            if row["import_status"] == "Imported":
+                return False, "Cannot reject a voucher that is already imported into TallyPrime."
+            v = dict(row)
+            now = utc_now_iso()
+            err_txt = reason.strip() or "Rejected by CA reviewer"
             conn.execute(
                 "UPDATE tally_vouchers SET approval_status='Rejected', error_message=?, updated_at=? WHERE id=?",
-                (reason, utc_now_iso(), voucher_id),
+                (err_txt, now, voucher_id),
             )
+            attempt_no = int(v.get("attempt_count") or 0) + 1
+            v["approved_by"] = rejected_by.strip() or "CA User"
+        self._record_import_attempt(v, v.get("tally_company", ""), attempt_no, "Rejected", "", err_txt, now)
+        self.audit.record(
+            event_type="TALLY_VOUCHER_REJECTED",
+            status="rejected",
+            client_id=v["client_id"],
+            details=f"Voucher {v['voucher_type']} #{v['voucher_number']} rejected by {rejected_by}: {err_txt}",
+        )
+        client = next((c for c in self.db.get_clients() if c["client_id"] == v["client_id"]), None)
+        if client:
+            self.export_import_reports(client, v.get("return_period") or "ALL")
+        return True, "Voucher rejected and logged to 06_TALLY_ERRORS."
 
     def import_approved_vouchers(
         self,

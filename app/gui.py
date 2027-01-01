@@ -783,6 +783,7 @@ class CAOfficeApp(tk.Tk):
         ttk.Button(abar, text="Prepare Invoice Vouchers", style="Secondary.TButton", command=self._on_prepare_tally_vouchers).pack(side="left", padx=(0, 6))
         ttk.Button(abar, text="Preview XML", style="Secondary.TButton", command=self._on_preview_voucher_xml).pack(side="left", padx=(0, 6))
         ttk.Button(abar, text="Approve Selected", style="Success.TButton", command=self._on_approve_tally_voucher).pack(side="left", padx=(0, 6))
+        ttk.Button(abar, text="Reject Selected", style="Danger.TButton", command=self._on_reject_tally_voucher).pack(side="left", padx=(0, 6))
         ttk.Button(abar, text="Import Approved to Tally", style="Primary.TButton", command=lambda: self._on_import_tally(False)).pack(side="left", padx=(0, 6))
         ttk.Button(abar, text="Retry Failed", style="Danger.TButton", command=lambda: self._on_import_tally(True)).pack(side="left", padx=(0, 6))
         ttk.Button(abar, text="Open 06_TALLY_ERRORS", style="Secondary.TButton", command=lambda: _open_path(self.paths.tally_errors_dir)).pack(side="right")
@@ -2075,6 +2076,31 @@ class CAOfficeApp(tk.Tk):
             messagebox.showwarning("Approval Partial", f"Approved: {ok_cnt}\nBlocked:\n- " + "\n- ".join(errs[:5]))
         else:
             messagebox.showinfo("Approved", f"Approved {ok_cnt} voucher(s) for TallyPrime import.")
+
+    def _on_reject_tally_voucher(self) -> None:
+        sel = self.tree_tally_vch.selection()
+        if not sel:
+            messagebox.showinfo("Select Voucher", "Select one or more vouchers to reject.")
+            return
+        who = simpledialog.askstring("Reject Voucher", "Enter reviewer name (e.g., CA Partner):", initialvalue="CA Partner")
+        if not who:
+            return
+        reason = simpledialog.askstring("Rejection Reason", "Why are you rejecting the selected voucher(s)?")
+        if reason is None:
+            return
+        ok_cnt = 0
+        errs = []
+        for iid in sel:
+            ok, msg = self.tally_mgr.reject_voucher(int(iid), reason=reason, rejected_by=who)
+            if ok:
+                ok_cnt += 1
+            else:
+                errs.append(msg)
+        self.refresh_all()
+        msg = f"Rejected: {ok_cnt} voucher(s).\nLogged to 06_TALLY_ERRORS\\TALLY_CONSOLIDATED_ERRORS.xlsx and client 09_PROCESSED_RECORDS."
+        if errs:
+            msg += "\n\nSkipped:\n- " + "\n- ".join(errs[:5])
+        messagebox.showinfo("Rejection Logged", msg)
 
     def _on_import_tally(self, retry_only: bool) -> None:
         cp = self._require_client_period()
