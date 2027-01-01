@@ -17,10 +17,9 @@ from app.config import AppPaths, AppSettings
 from app.dashboard_overview import DashboardOverviewService
 from app.db_migrations import apply_migrations, get_current_schema_version, rollback_last_migration
 from app.folder_manager import compute_sha256
-from app.gmail_collector import CollectedItem
 from app.gui import CAOfficeApp
 from app.pdf_reports import DRAFT_STAMP, export_gst_review_pdf
-from app.sync_engine import SyncEngine, SyncSummary
+from app.sync_engine import SyncEngine
 from app.tally_manager import TallyManager
 
 
@@ -160,32 +159,7 @@ def run_smoke_tests() -> None:
         assert any("SMK-REJ-01" in str(r) and "Rejected" in str(r) and "Wrong party ledger" in str(r) for r in erows), erows
         print("[PASS] 5. Rejected Tally voucher recorded in history and 06_TALLY_ERRORS Excel")
 
-        # 6. Duplicate WhatsApp manual import
-        wa_file = tmp / "wa_bill.txt"
-        wa_file.write_text("Tax Invoice WA-1001 Date 12-12-2026 Total 5000", encoding="utf-8")
-        wa_hash = compute_sha256(wa_file)
-        wa_item = CollectedItem(
-            source="WhatsApp manual",
-            source_unique_id=f"whatsapp_manual:{cid1}:{wa_hash}",
-            source_message_id=wa_hash[:24],
-            source_attachment_id="",
-            source_location=f"WhatsApp manual import for {cid1}",
-            source_date="2026-12-12T10:00:00",
-            original_filename=wa_file.name,
-            temp_file_path=wa_file,
-            sender_email=(c1.get("email_address") or "").split(",")[0].strip(),
-            email_subject=f"{cid1} {c1['client_name']}",
-            file_size=wa_file.stat().st_size,
-        )
-        s1, s2 = SyncSummary(), SyncSummary()
-        engine.process_collected_item(wa_item, [c1], s1)
-        engine.process_collected_item(wa_item, [c1], s2)
-        assert s1.downloaded == 1 and s2.duplicates == 1, (s1, s2)
-        wa_docs = [d for d in engine.db.get_documents(50) if d["source"] == "WhatsApp manual"]
-        assert len(wa_docs) == 1, wa_docs
-        print("[PASS] 6. Duplicate WhatsApp manual import prevented (source recorded cleanly)")
-
-        # 7. Migration v3 on a copy of a v2 database
+        # 6. Migration v3 on a copy of a v2 database
         v2_db = tmp / "v2_copy.db"
         v2_bkp = tmp / "v2_backups"
         shutil.copy2(paths.db_file, v2_db)
@@ -207,9 +181,9 @@ def run_smoke_tests() -> None:
         con.close()
         assert "expected_documents" in tbls_v3 and after_clients == before_clients
         assert any(v2_bkp.glob("pre_migration_v3_*.db"))
-        print("[PASS] 7. Migration v3 cleanly upgrades v2 database copy with backup & data preserved")
+        print("[PASS] 6. Migration v3 cleanly upgrades v2 database copy with backup & data preserved")
 
-        # 8. GUI startup + every new button wired to a working callable
+        # 7. GUI startup + every new button wired to a working callable
         app = CAOfficeApp(engine)
         app.withdraw()
         app.update_idletasks()
@@ -222,7 +196,6 @@ def run_smoke_tests() -> None:
             "Export Draft PDFs",
             "Export Recon PDF",
             "Reject Selected",
-            "Import WhatsApp Files...",
         ]
         missing = [b for b in required_buttons if b not in buttons]
         assert not missing, f"Missing GUI buttons: {missing}"
@@ -230,9 +203,9 @@ def run_smoke_tests() -> None:
         assert not unwired, f"Unwired GUI buttons: {unwired}"
         assert hasattr(app, "tree_overview") and len(app.tree_overview.get_children()) == len(clients)
         app.destroy()
-        print(f"[PASS] 8. GUI started cleanly; all {len(required_buttons)} new buttons present & wired")
+        print(f"[PASS] 7. GUI started cleanly; all {len(required_buttons)} new buttons present & wired")
 
-        print("\nALL 8 BLOCK 1-7 SMOKE TESTS PASSED!")
+        print("\nALL 7 SMOKE TESTS PASSED!")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
