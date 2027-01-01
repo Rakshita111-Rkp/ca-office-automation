@@ -125,14 +125,14 @@ def run_tests() -> None:
         paths = AppPaths(root)
         engine = SyncEngine(paths, AppSettings(auto_backup_on_sync=False))
         engine.initialize_environment()
-        assert get_current_schema_version(paths.db_file) == 2
+        assert get_current_schema_version(paths.db_file) == 3
         bk_files = list(paths.backups_dir.glob("pre_migration_v1_*.db"))
         assert len(bk_files) >= 1, "Pre-migration DB backup missing!"
         rb = rollback_last_migration(paths.db_file)
-        assert rb and rb["version"] == 2
-        assert get_current_schema_version(paths.db_file) == 1
+        assert rb and rb["version"] == 3
+        assert get_current_schema_version(paths.db_file) == 2
         reapplied = apply_migrations(paths.db_file, paths.backups_dir)
-        assert len(reapplied) == 1 and get_current_schema_version(paths.db_file) == 2
+        assert len(reapplied) == 1 and get_current_schema_version(paths.db_file) == 3
         # Test restore on isolated copy
         restore_copy = tmp_base / "restored_test.db"
         restore_database_from_backup(bk_files[0], restore_copy)

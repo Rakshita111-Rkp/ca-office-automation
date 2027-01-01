@@ -31,13 +31,13 @@ def run_pilot_tests() -> None:
         p2 = Phase2Engine(paths, engine.db, engine.folder_mgr, engine.audit)
         corr = CACorrectionWorkflow(paths, engine.db, engine.audit)
 
-        # 1. Verify v2 migration applied cleanly + reversible rollback/re-apply
-        assert get_current_schema_version(paths.db_file) == 2
+        # 1. Verify v2 & v3 migrations applied cleanly + reversible rollback/re-apply
+        assert get_current_schema_version(paths.db_file) == 3
         assert len(list(paths.backups_dir.glob("pre_migration_v2_*.db"))) >= 1
         rb = rollback_last_migration(paths.db_file)
-        assert rb and rb["version"] == 2
+        assert rb and rb["version"] == 3
         apply_migrations(paths.db_file, paths.backups_dir)
-        assert get_current_schema_version(paths.db_file) == 2
+        assert get_current_schema_version(paths.db_file) == 3
 
         cl_a_gstin = _vg("27AABCA1111F1Z")
         cl_b_gstin = _vg("24AABCB2222F1Z")
