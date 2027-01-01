@@ -13,7 +13,8 @@ from typing import Any, Callable, Dict, Optional
 
 from .bank_processor import BankStatementProcessor
 from .bank_reconciler import BankReconciler
-from .config import APP_NAME, AppPaths, AppSettings, CATEGORY_LABELS, save_settings
+from .ca_corrections import CACorrectionWorkflow
+from .config import APP_NAME, AppPaths, AppSettings, CATEGORY_LABELS, MONTH_CATEGORY_FOLDERS, save_settings
 from .dashboard_overview import DEFAULT_EXPECTED_CHECKLIST, DashboardOverviewService
 from .folder_manager import format_mmmyy
 from .gst_utils import fy_months_mmmyy, get_default_fy_options, mmmyy_to_fy
@@ -52,6 +53,19 @@ def _open_path(path: Path | str) -> None:
         os.startfile(str(p))  # Windows native open
     except Exception:
         subprocess.Popen(["explorer", str(p)])
+
+
+def _friendly_error(exc: Exception | str) -> str:
+    """Convert common technical errors into clear, plain-language guidance for CA staff."""
+    msg = str(exc)
+    low = msg.lower()
+    if "permission denied" in low or "being used by another process" in low:
+        return "The file is currently open in Excel or another app. Please close it and try again.\n\nDetails: " + msg
+    if "no such file" in low or "not found" in low:
+        return "A required file or folder could not be found. Check that it has not been moved or deleted.\n\nDetails: " + msg
+    if "badzipfile" in low or "not a zip file" in low:
+        return "This Excel file appears corrupted or is not a real .xlsx file. Re-save it in Excel and try again.\n\nDetails: " + msg
+    return msg
 
 
 def _fmt_iso(val: str) -> str:
@@ -175,6 +189,7 @@ class CAOfficeApp(tk.Tk):
         self.tally_mgr = TallyManager(engine.paths, engine.db, engine.audit)
         self.bank_proc = BankStatementProcessor(engine.paths, engine.db, engine.audit)
         self.bank_recon = BankReconciler(engine.paths, engine.db, engine.audit, self.bank_proc, self.tally_mgr)
+        self.ca_corrections = CACorrectionWorkflow(engine.paths, engine.db, engine.audit)
         self.overview_svc = DashboardOverviewService(engine.db)
 
         self._auto_sync_running = False
@@ -686,6 +701,8 @@ class CAOfficeApp(tk.Tk):
         ttk.Button(pbar, text="Approve Selected Draft", style="Success.TButton", command=self._on_approve_return).pack(side="left", padx=(0, 6))
         ttk.Button(pbar, text="Confirm Uploaded (Ref#)", style="Secondary.TButton", command=self._on_confirm_uploaded).pack(side="left", padx=(0, 6))
         ttk.Button(pbar, text="Confirm Filed (ARN#)", style="Secondary.TButton", command=self._on_confirm_filed).pack(side="left", padx=(0, 6))
+        ttk.Button(pbar, text="Export CA Corrections", style="Secondary.TButton", command=self._on_export_ca_corrections).pack(side="left", padx=(0, 6))
+        ttk.Button(pbar, text="Import CA Corrections...", style="Primary.TButton", command=self._on_import_ca_corrections).pack(side="left", padx=(0, 6))
         ttk.Button(pbar, text="Open gst.gov.in", style="Primary.TButton", command=lambda: self.phase2.portal.open_gst_portal()).pack(side="right", padx=(6, 0))
         ttk.Button(pbar, text="Open GST_REVIEW_REPORT.xlsx", style="Secondary.TButton", command=self._open_gst_review_report).pack(side="right")
 
@@ -867,6 +884,7 @@ class CAOfficeApp(tk.Tk):
         bar = self._make_card(root, fill="x", pady=(10, 8))
         ttk.Button(bar, text="Mark Selected as Resolved", style="Success.TButton", command=lambda: self._update_review_item("Resolved")).pack(side="left", padx=(0, 8))
         ttk.Button(bar, text="Mark Pending", style="Secondary.TButton", command=lambda: self._update_review_item("Pending Review")).pack(side="left", padx=(0, 8))
+        ttk.Button(bar, text="Reassign Client...", style="Primary.TButton", command=self._on_reassign_review_doc).pack(side="left", padx=(0, 8))
         ttk.Button(bar, text="Open Saved File", style="Secondary.TButton", command=self._open_selected_review_file).pack(side="left")
         ttk.Button(bar, text="Export & Open REVIEW_REPORT.xlsx", style="Primary.TButton", command=self._open_review_report).pack(side="right")
 
@@ -2208,6 +2226,169 @@ class CAOfficeApp(tk.Tk):
         btn_f.pack(fill="x", padx=16, pady=14)
         ttk.Button(btn_f, text="Save Checklist", style="Primary.TButton", command=save_checklist).pack(side="right", padx=(8, 0))
         ttk.Button(btn_f, text="Cancel", style="Secondary.TButton", command=win.destroy).pack(side="right")
+
+    def _on_export_ca_corrections(self) -> None:
+        cp = self._require_client_period()
+        if not cp:
+            return
+        cid, _fy, rp = cp
+        try:
+            client = self.phase2._get_client(cid)
+            out_path = self.ca_corrections.export_corrections_sheet(client, rp, include_all=False)
+            self.engine.audit.record("CA_CORRECTIONS_EXPORTED", "success", client_id=cid, details=str(out_path))
+            if messagebox.askyesno(
+                "Correction Sheet Ready",
+                f"Exported records needing CA review for {client['client_name']} ({rp}):\n{out_path}\n\n"
+                "Do not edit Record ID or Client ID columns.\nOpen the Excel file now?",
+            ):
+                _open_path(out_path)
+        except Exception as exc:
+            messagebox.showerror("Could Not Export Corrections", _friendly_error(exc))
+
+    def _on_import_ca_corrections(self) -> None:
+        cp = self._require_client_period()
+        if not cp:
+            return
+        cid, _fy, rp = cp
+        f = filedialog.askopenfilename(
+            title=f"Select Filled CA Corrections Excel for {cid} ({rp})",
+            filetypes=[("Excel files", "*.xlsx"), ("All files", "*.*")],
+        )
+        if not f:
+            return
+        who = simpledialog.askstring("Who Made These Corrections?", "Enter your name for the audit trail:", initialvalue="CA Partner")
+        if not who:
+            return
+        try:
+            client = self.phase2._get_client(cid)
+            res = self.ca_corrections.import_corrections_sheet(client, f, who.strip())
+            self.refresh_all()
+            msg = (
+                f"Updated records: {res['updated_records']}\n"
+                f"Fields changed: {res['fields_changed']}\n\n"
+                "Original source documents were NOT changed. All edits are logged in the audit trail."
+            )
+            if res["errors"]:
+                msg += "\n\nItems skipped because of problems:\n- " + "\n- ".join(res["errors"][:8])
+                messagebox.showwarning("Imported With Some Skipped Rows", msg)
+            else:
+                messagebox.showinfo("Corrections Imported", msg)
+        except Exception as exc:
+            messagebox.showerror("Could Not Import Corrections", _friendly_error(exc))
+
+    def _on_reassign_review_doc(self) -> None:
+        sel = self.tree_review.selection()
+        if not sel:
+            messagebox.showinfo("Select Document", "Select a row in the Review Required table first.")
+            return
+        iss = self._review_cache.get(sel[0])
+        if not iss:
+            return
+        src_path = Path(iss.get("saved_path") or "")
+        if not src_path.exists():
+            messagebox.showwarning(
+                "Original File Missing",
+                "The saved file could not be found on disk, so it cannot be copied to another client.\n"
+                f"Expected location:\n{src_path}",
+            )
+            return
+        active_clients = self.engine.db.get_clients(active_only=True)
+        if not active_clients:
+            messagebox.showinfo("No Clients", "Please add an active client first in the Clients tab.")
+            return
+
+        win = tk.Toplevel(self)
+        win.title("Reassign Document to Client (Safe Copy)")
+        win.configure(bg=BG_CARD)
+        win.geometry("470x290")
+        win.transient(self)
+        win.grab_set()
+        tk.Label(
+            win,
+            text=(
+                f"Document: {iss['original_filename']}\n"
+                f"Currently under: {iss['client_name']}\n\n"
+                "The original file will be KEPT safely where it is.\n"
+                "A copy will be placed inside the chosen client's folder and logged."
+            ),
+            bg=BG_CARD,
+            fg=TEXT_DARK,
+            justify="left",
+            wraplength=430,
+        ).pack(anchor="w", padx=16, pady=(12, 10))
+
+        frm = tk.Frame(win, bg=BG_CARD)
+        frm.pack(fill="x", padx=16)
+        tk.Label(frm, text="Target Client:", bg=BG_CARD).grid(row=0, column=0, sticky="w", pady=4)
+        cl_labels = [f"{c['client_id']} — {c['client_name']}" for c in active_clients]
+        v_cl = tk.StringVar(value=cl_labels[0])
+        ttk.Combobox(frm, textvariable=v_cl, values=cl_labels, state="readonly", width=34).grid(row=0, column=1, padx=8, pady=4)
+
+        tk.Label(frm, text="Month (MMMYY):", bg=BG_CARD).grid(row=1, column=0, sticky="w", pady=4)
+        default_m = iss["detected_month"] if iss.get("detected_month") and len(iss["detected_month"]) == 5 else self.selected_period_var.get()
+        v_mo = tk.StringVar(value=default_m)
+        ttk.Entry(frm, textvariable=v_mo, width=14).grid(row=1, column=1, sticky="w", padx=8, pady=4)
+
+        tk.Label(frm, text="Category Folder:", bg=BG_CARD).grid(row=2, column=0, sticky="w", pady=4)
+        default_cat = iss.get("detected_category") if iss.get("detected_category") in MONTH_CATEGORY_FOLDERS else "08_REVIEW_REQUIRED"
+        v_cat = tk.StringVar(value=default_cat)
+        ttk.Combobox(frm, textvariable=v_cat, values=list(MONTH_CATEGORY_FOLDERS), state="readonly", width=26).grid(row=2, column=1, sticky="w", padx=8, pady=4)
+
+        def do_reassign() -> None:
+            try:
+                target_cid = v_cl.get().split(" — ", 1)[0].strip()
+                target_c = next(c for c in active_clients if c["client_id"] == target_cid)
+                month_code = (v_mo.get() or "").strip().upper() or "UNKNOWN_MONTH"
+                cat_code = v_cat.get().strip() or "08_REVIEW_REQUIRED"
+                target_dir = self.engine.folder_mgr.get_target_directory(
+                    target_c["client_id"], target_c["client_name"], month_code, cat_code
+                )
+                saved_path, saved_name = self.engine.folder_mgr.save_file_safely(
+                    src_path, target_dir, iss["original_filename"]
+                )
+                fhash = self.engine.folder_mgr.compute_sha256(saved_path)
+                ts = datetime.now().strftime("%Y%m%d%H%M%S")
+                self.engine.db.insert_document({
+                    "client_id": target_c["client_id"],
+                    "client_name": target_c["client_name"],
+                    "original_filename": iss["original_filename"],
+                    "saved_filename": saved_name,
+                    "saved_path": str(saved_path),
+                    "source": f"{iss.get('source', 'Manual')} (Reassigned)",
+                    "source_unique_id": f"{iss.get('source_id') or iss['id']}:reassign:{target_cid}:{ts}",
+                    "source_location": f"Copied from {iss['client_name']} ({src_path})",
+                    "file_hash": fhash,
+                    "file_size": saved_path.stat().st_size,
+                    "detected_category": cat_code,
+                    "detected_month": month_code,
+                    "invoice_number": iss.get("invoice_number", ""),
+                    "needs_review": False,
+                    "review_reason": f"Reassigned from {iss['client_name']} (original kept)",
+                })
+                self.engine.db.update_review_status(int(sel[0]), "Resolved")
+                self.engine.audit.record(
+                    "DOCUMENT_REASSIGNED",
+                    "success",
+                    source=iss.get("source", ""),
+                    client_id=target_cid,
+                    filename=iss["original_filename"],
+                    details=f"Copied from '{iss['client_name']}' ({src_path}) to {saved_path}. Original kept untouched.",
+                )
+                self.engine.report_gen.generate()
+                win.destroy()
+                self.refresh_all()
+                messagebox.showinfo(
+                    "Document Reassigned Safely",
+                    f"A copy was saved to:\n{saved_path}\n\n"
+                    f"Original file was kept untouched at:\n{src_path}",
+                )
+            except Exception as exc:
+                messagebox.showerror("Could Not Reassign Document", _friendly_error(exc))
+
+        bfr = tk.Frame(win, bg=BG_CARD)
+        bfr.pack(fill="x", padx=16, pady=14)
+        ttk.Button(bfr, text="Copy & Reassign", style="Primary.TButton", command=do_reassign).pack(side="right", padx=(8, 0))
+        ttk.Button(bfr, text="Cancel", style="Secondary.TButton", command=win.destroy).pack(side="right")
 
     def _on_close(self) -> None:
         if self._auto_sync_after_id is not None:
