@@ -225,8 +225,57 @@ def _down_v1_phase3_4(conn: sqlite3.Connection) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Migration V2: Additive Phase 2 pilot fields + CA correction audit trail
+# ---------------------------------------------------------------------------
+_V2_EXTRACTED_COLUMNS = [
+    ("orig_inv_no", "TEXT DEFAULT ''"),
+    ("orig_inv_date", "TEXT DEFAULT ''"),
+    ("uqc", "TEXT DEFAULT ''"),
+    ("qty", "REAL"),
+    ("sbpcode", "TEXT DEFAULT ''"),
+    ("sbnum", "TEXT DEFAULT ''"),
+    ("sbdt", "TEXT DEFAULT ''"),
+]
+
+
+def _up_v2_phase2_pilot_fields(conn: sqlite3.Connection) -> None:
+    existing_cols = {
+        r[1] for r in conn.execute("PRAGMA table_info(extracted_records)").fetchall()
+    }
+    for col_name, col_def in _V2_EXTRACTED_COLUMNS:
+        if col_name not in existing_cols:
+            conn.execute(f"ALTER TABLE extracted_records ADD COLUMN {col_name} {col_def};")
+
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS ca_correction_audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            client_id TEXT NOT NULL,
+            extracted_record_id INTEGER NOT NULL,
+            field_name TEXT NOT NULL,
+            old_value TEXT DEFAULT '',
+            new_value TEXT DEFAULT '',
+            corrected_by TEXT DEFAULT '',
+            corrected_at TEXT NOT NULL,
+            source_excel TEXT DEFAULT '',
+            notes TEXT DEFAULT '',
+            FOREIGN KEY (extracted_record_id) REFERENCES extracted_records(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_ca_corr_client ON ca_correction_audit(client_id, extracted_record_id);
+        """
+    )
+
+
+def _down_v2_phase2_pilot_fields(conn: sqlite3.Connection) -> None:
+    # SQLite keeps added columns safely nullable/defaulted for full backward compatibility;
+    # drop only the new audit table on rollback.
+    conn.execute("DROP TABLE IF EXISTS ca_correction_audit;")
+
+
 MIGRATIONS: List[Tuple[int, str, MigrationFn, MigrationFn]] = [
     (1, "phase3_tally_and_phase4_bank_automation", _up_v1_phase3_4, _down_v1_phase3_4),
+    (2, "pilot_phase2_missing_fields_and_correction_audit", _up_v2_phase2_pilot_fields, _down_v2_phase2_pilot_fields),
 ]
 
 

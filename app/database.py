@@ -666,8 +666,9 @@ class Database:
                     invoice_date, place_of_supply, nature_of_supply, expense_category,
                     asset_description, hsn_sac, tax_rate, taxable_value, cgst, sgst,
                     igst, cess, invoice_total, reverse_charge, itc_status,
-                    extraction_confidence, notes, extracted_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    extraction_confidence, notes, extracted_at,
+                    orig_inv_no, orig_inv_date, uqc, qty, sbpcode, sbnum, sbdt
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(client_id, document_id, record_type) DO UPDATE SET
                     return_period=excluded.return_period,
                     financial_year=excluded.financial_year,
@@ -693,7 +694,14 @@ class Database:
                     itc_status=excluded.itc_status,
                     extraction_confidence=excluded.extraction_confidence,
                     notes=excluded.notes,
-                    extracted_at=excluded.extracted_at
+                    extracted_at=excluded.extracted_at,
+                    orig_inv_no=CASE WHEN excluded.orig_inv_no != '' THEN excluded.orig_inv_no ELSE extracted_records.orig_inv_no END,
+                    orig_inv_date=CASE WHEN excluded.orig_inv_date != '' THEN excluded.orig_inv_date ELSE extracted_records.orig_inv_date END,
+                    uqc=CASE WHEN excluded.uqc != '' THEN excluded.uqc ELSE extracted_records.uqc END,
+                    qty=COALESCE(excluded.qty, extracted_records.qty),
+                    sbpcode=CASE WHEN excluded.sbpcode != '' THEN excluded.sbpcode ELSE extracted_records.sbpcode END,
+                    sbnum=CASE WHEN excluded.sbnum != '' THEN excluded.sbnum ELSE extracted_records.sbnum END,
+                    sbdt=CASE WHEN excluded.sbdt != '' THEN excluded.sbdt ELSE extracted_records.sbdt END
                 """,
                 (
                     rec["client_id"],
@@ -724,6 +732,13 @@ class Database:
                     rec.get("extraction_confidence", "LOW"),
                     rec.get("notes", ""),
                     now,
+                    rec.get("orig_inv_no", ""),
+                    rec.get("orig_inv_date", ""),
+                    rec.get("uqc", ""),
+                    rec.get("qty"),
+                    rec.get("sbpcode", ""),
+                    rec.get("sbnum", ""),
+                    rec.get("sbdt", ""),
                 ),
             )
             return int(cur.lastrowid)

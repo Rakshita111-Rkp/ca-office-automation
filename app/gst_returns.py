@@ -414,6 +414,19 @@ class GSTReturnPreparer:
                             }
                         ],
                     }
+                    orig_inum = _extract_optional_field(s, "orig_inv_no")
+                    orig_idt = _extract_optional_field(s, "orig_inv_date")
+                    if orig_inum:
+                        nt_obj["inum"] = orig_inum
+                    if orig_idt:
+                        nt_obj["idt"] = orig_idt
+                    if not (orig_inum and orig_idt):
+                        _add_issue(
+                            dname, inum, "CDNR Original Invoice Ref Missing",
+                            "Credit/Debit note is missing original invoice number/date (orig_inv_no/orig_inv_date) — NOT guessed.",
+                            "Fill original invoice number and date using CA Corrections Excel.",
+                            "WARNING",
+                        )
                     cdnr_groups[ctin].append(nt_obj)
                     src_b2b_totals["txval"] = round2(src_b2b_totals["txval"] + sign * txval)
                     src_b2b_totals["iamt"] = round2(src_b2b_totals["iamt"] + sign * iamt)
@@ -845,32 +858,44 @@ class GSTReturnPreparer:
         t31_d = sums(inward_rcm)
 
         # Table 4 ITC: ONLY clearly confirmed/eligible ITC — NEVER auto-claim uncertain or blocked ITC!
-        # Check GSTR-2B matched records if 2B was imported
+        # Credit Notes matched & eligible in GSTR-2B CDNR reduce ITC (-1); matched eligible Debit Notes add (+1).
         gstr2b_rows = self.db.get_gstr2b_records(cid, rp)
-        gstr2b_keys = {
-            (r["supplier_gstin"].upper(), r["invoice_number"].upper())
-            for r in gstr2b_rows
-            if r.get("itc_availability") == "Yes"
-        }
+        gstr2b_map: Dict[Tuple[str, str], str] = {}
+        for gr in gstr2b_rows:
+            if gr.get("itc_availability") == "Yes" and gr.get("invoice_type") not in ("ISD_UNSUPPORTED", "CDN_UNCLEAR"):
+                gstr2b_map[(gr["supplier_gstin"].upper(), gr["invoice_number"].upper())] = gr.get("invoice_type", "R")
 
         eligible_itc = []
+        eligible_cdn_credits = []
+        eligible_cdn_debits = []
         ineligible_itc = []
         uncertain_itc = []
         for r in itc_recs:
             st = (r.get("itc_status") or "").lower()
+            sub = (r.get("doc_subtype") or "INVOICE").upper()
             if "ineligible" in st:
                 ineligible_itc.append(r)
             elif gstr2b_rows:
                 key = ((r.get("party_gstin") or "").upper(), (r.get("invoice_number") or "").upper())
-                if key in gstr2b_keys:
+                ptype = gstr2b_map.get(key)
+                if ptype is None:
+                    uncertain_itc.append(r)
+                elif sub == "CREDIT_NOTE" and ptype == "CDN_C":
+                    eligible_cdn_credits.append(r)
+                elif sub == "DEBIT_NOTE" and ptype == "CDN_D":
+                    eligible_cdn_debits.append(r)
+                elif sub not in ("CREDIT_NOTE", "DEBIT_NOTE") and not ptype.startswith("CDN_"):
                     eligible_itc.append(r)
                 else:
                     uncertain_itc.append(r)
             else:
-                # Without GSTR-2B confirmation, keep ITC in UNCERTAIN bucket for CA approval!
                 uncertain_itc.append(r)
 
-        t4_elig = sums(eligible_itc)
+        def _net_itc(base_rows, dn_rows, cn_rows):
+            b, d, c = sums(base_rows), sums(dn_rows), sums(cn_rows)
+            return tuple(round2(b[i] + d[i] - c[i]) for i in range(5))
+
+        t4_elig = _net_itc(eligible_itc, eligible_cdn_debits, eligible_cdn_credits)
         t4_inelig = sums(ineligible_itc)
         t4_uncert = sums(uncertain_itc)
 
