@@ -16,7 +16,8 @@ from .bank_reconciler import BankReconciler
 from .ca_corrections import CACorrectionWorkflow
 from .config import APP_NAME, AppPaths, AppSettings, CATEGORY_LABELS, MONTH_CATEGORY_FOLDERS, save_settings
 from .dashboard_overview import DEFAULT_EXPECTED_CHECKLIST, DashboardOverviewService
-from .folder_manager import format_mmmyy
+from .folder_manager import compute_sha256, format_mmmyy
+from .gmail_collector import CollectedItem
 from .gst_utils import fy_months_mmmyy, get_default_fy_options, mmmyy_to_fy
 from .pdf_reports import export_available_gst_pdfs, export_bank_recon_pdf
 from .phase2_engine import Phase2Engine
@@ -582,6 +583,7 @@ class CAOfficeApp(tk.Tk):
         ttk.Button(toolbar, text="+ Add Client", style="Primary.TButton", command=self._add_client_dialog).pack(side="left", padx=(0, 8))
         ttk.Button(toolbar, text="Edit Selected", style="Secondary.TButton", command=self._edit_client_dialog).pack(side="left", padx=(0, 8))
         ttk.Button(toolbar, text="Open Client Folder", style="Secondary.TButton", command=self._open_selected_client_folder).pack(side="left", padx=(0, 8))
+        ttk.Button(toolbar, text="Import WhatsApp Files...", style="Success.TButton", command=self._on_import_whatsapp_files).pack(side="left", padx=(0, 8))
         ttk.Button(toolbar, text="Remove from List", style="Secondary.TButton", command=self._remove_client).pack(side="left", padx=(0, 8))
 
         ttk.Button(toolbar, text="Open CLIENT_MASTER.xlsx", style="Secondary.TButton", command=lambda: _open_path(self.paths.client_master_file)).pack(side="right")
@@ -2375,7 +2377,7 @@ class CAOfficeApp(tk.Tk):
                 saved_path, saved_name = self.engine.folder_mgr.save_file_safely(
                     src_path, target_dir, iss["original_filename"]
                 )
-                fhash = self.engine.folder_mgr.compute_sha256(saved_path)
+                fhash = compute_sha256(saved_path)
                 ts = datetime.now().strftime("%Y%m%d%H%M%S")
                 self.engine.db.insert_document({
                     "client_id": target_c["client_id"],
@@ -2473,6 +2475,75 @@ class CAOfficeApp(tk.Tk):
                 _open_path(pdf)
         except Exception as exc:
             messagebox.showerror("Could Not Export Bank PDF", _friendly_error(exc))
+
+    def _on_import_whatsapp_files(self) -> None:
+        sel = self.tree_clients.selection()
+        cid = sel[0] if sel else self._get_selected_client_id()
+        if not cid:
+            messagebox.showinfo("Select Client", "Please select a client row first to import saved WhatsApp files.")
+            return
+        client = next((c for c in self._clients_cache if c["client_id"] == cid), None)
+        if not client:
+            messagebox.showwarning("Client Not Found", f"Client '{cid}' was not found in the active client list.")
+            return
+
+        files = filedialog.askopenfilenames(
+            title=f"Select Saved WhatsApp Files for {client['client_name']} ({cid})",
+            filetypes=[
+                ("Supported Documents", "*.pdf *.xlsx *.xlsm *.xls *.csv *.docx *.doc *.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp *.txt"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not files:
+            return
+
+        summary = SyncSummary()
+        first_email = (client.get("email_address") or "").split(",")[0].strip()
+        for fpath in files:
+            p = Path(fpath)
+            try:
+                fhash = compute_sha256(p)
+                mtime = datetime.fromtimestamp(p.stat().st_mtime).isoformat(timespec="seconds")
+                item = CollectedItem(
+                    source="WhatsApp manual",
+                    source_unique_id=f"whatsapp_manual:{cid}:{fhash}",
+                    source_message_id=fhash[:24],
+                    source_attachment_id="",
+                    source_location=f"WhatsApp manual import for {cid} ({client['client_name']})",
+                    source_date=mtime,
+                    original_filename=p.name,
+                    temp_file_path=p,
+                    sender_email=first_email,
+                    email_subject=f"{cid} {client['client_name']}",
+                    file_size=p.stat().st_size,
+                )
+                self.engine.process_collected_item(item, [client], summary)
+            except Exception as exc:
+                summary.failed += 1
+                summary.errors.append(f"{p.name}: {_friendly_error(exc)}")
+
+        self.engine.report_gen.generate()
+        self.engine.audit.record(
+            "WHATSAPP_MANUAL_IMPORT",
+            "success" if summary.failed == 0 else "partial",
+            source="WhatsApp manual",
+            client_id=cid,
+            details=f"Files={len(files)} | Saved={summary.downloaded} | Duplicates={summary.duplicates} | Review={summary.review_flagged} | Failed={summary.failed}",
+        )
+        self.refresh_all()
+        msg = (
+            f"Client: {client['client_name']} ({cid})\n"
+            f"Source recorded as: WhatsApp manual\n\n"
+            f"Saved: {summary.downloaded}\n"
+            f"Duplicates skipped: {summary.duplicates}\n"
+            f"Sent to Review Required: {summary.review_flagged}\n"
+            f"Failed: {summary.failed}"
+        )
+        if summary.errors:
+            msg += "\n\nIssues:\n- " + "\n- ".join(summary.errors[:6])
+            messagebox.showwarning("WhatsApp Import Finished With Warnings", msg)
+        else:
+            messagebox.showinfo("WhatsApp Files Imported", msg)
 
     def _on_close(self) -> None:
         if self._auto_sync_after_id is not None:
